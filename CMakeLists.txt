@@ -53,6 +53,7 @@ option(TPL_COMBBLAS_INCLUDE_DIRS "List of absolute paths to CombBLAS include dir
 #-- CUDA
 option(TPL_ENABLE_CUDALIB   "Enable the CUDA libraries" OFF)
 option(TPL_ENABLE_HIPLIB   "Enable the HIP libraries" OFF)
+option(enable_mi300a       "Enable the unified-memory code for AMD MI300A (needs HIP, see README_MI300A.md)" OFF)
 #-- NVSHMEM
 option(TPL_ENABLE_NVSHMEM   "Enable the NVSHMEM libraries" OFF)
 option(TPL_ENABLE_ROCSHMEM   "Enable the ROCSHMEM libraries" OFF)
@@ -388,6 +389,18 @@ if (TPL_ENABLE_HIPLIB)   ## want to use hip
   else()
     message("-- HIP libraries not found.")
   endif()
+endif()
+
+#--------------------- MI300A ---------------------
+if (enable_mi300a)
+  if (NOT HAVE_HIP OR NOT enable_double)
+    message(FATAL_ERROR "enable_mi300a needs TPL_ENABLE_HIPLIB=ON and enable_double=ON")
+  endif()
+  if (TPL_ENABLE_NVSHMEM OR TPL_ENABLE_ROCSHMEM)
+    message(FATAL_ERROR "enable_mi300a does not support NVSHMEM or ROCSHMEM")
+  endif()
+  message("-- Enabled the MI300A unified-memory code. Set HSA_XNACK=1 at run time.")
+  add_compile_definitions(SLU_MI300A)
 endif()
 
 #--------------------- BLAS ---------------------
