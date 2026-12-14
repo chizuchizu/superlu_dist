@@ -43,11 +43,19 @@ xlpanelGPU_t<T> xlpanel_t<T>::copyToGPU()
     size_t idxSize = sizeof(int_t) * indexSize();
     size_t valSize = sizeof(T) * nzvalSize();
 
+#ifdef SLU_MI300A
+    /* Unified memory (HSA_XNACK=1): the GPU uses the host panel itself.
+       Nothing is copied in either direction and nothing is freed here. */
+    (void)idxSize; (void)valSize;
+    gpuPanel.index = index;
+    gpuPanel.val = val;
+#else
     gpuErrchk(gpuMalloc(&gpuPanel.index, idxSize));
     gpuErrchk(gpuMalloc(&gpuPanel.val, valSize));
 
     gpuErrchk(gpuMemcpy(gpuPanel.index, index, idxSize, gpuMemcpyHostToDevice));
     gpuErrchk(gpuMemcpy(gpuPanel.val, val, valSize, gpuMemcpyHostToDevice));
+#endif
 
     return gpuPanel;
 }
@@ -76,6 +84,7 @@ int_t xlpanel_t<T>::copyFromGPU()
 {
     if(isEmpty())
         return 0;
+    if (gpuPanel.val == val) return 0;  /* the same memory */
     size_t valSize = sizeof(T) * nzvalSize();
     gpuErrchk(gpuMemcpy(val, gpuPanel.val,  valSize, gpuMemcpyDeviceToHost));
     return 0;
@@ -86,6 +95,7 @@ int_t xupanel_t<T>::copyFromGPU()
 {
     if(isEmpty())
         return 0;
+    if (gpuPanel.val == val) return 0;  /* the same memory */
     size_t valSize = sizeof(T) * nzvalSize();
     gpuErrchk(gpuMemcpy(val, gpuPanel.val,  valSize, gpuMemcpyDeviceToHost));
     return 0;
@@ -96,6 +106,7 @@ int xupanel_t<T>::copyBackToGPU()
 {
     if(isEmpty())
         return 0;
+    if (gpuPanel.val == val) return 0;  /* the same memory */
     size_t valSize = sizeof(T) * nzvalSize();
     gpuErrchk(gpuMemcpy(gpuPanel.val, val,  valSize, gpuMemcpyHostToDevice));
 }
@@ -105,6 +116,7 @@ int xlpanel_t<T>::copyBackToGPU()
 {
     if(isEmpty())
         return 0;
+    if (gpuPanel.val == val) return 0;  /* the same memory */
     size_t valSize = sizeof(T) * nzvalSize();
     gpuErrchk(gpuMemcpy(gpuPanel.val, val,  valSize, gpuMemcpyHostToDevice));
 }
@@ -117,11 +129,19 @@ xupanelGPU_t<T> xupanel_t<T>::copyToGPU()
     size_t idxSize = sizeof(int_t) * indexSize();
     size_t valSize = sizeof(T) * nzvalSize();
 
+#ifdef SLU_MI300A
+    /* Unified memory (HSA_XNACK=1): the GPU uses the host panel itself.
+       Nothing is copied in either direction and nothing is freed here. */
+    (void)idxSize; (void)valSize;
+    gpuPanel.index = index;
+    gpuPanel.val = val;
+#else
     gpuErrchk(gpuMalloc(&gpuPanel.index, idxSize));
     gpuErrchk(gpuMalloc(&gpuPanel.val, valSize));
 
     gpuErrchk(gpuMemcpy(gpuPanel.index, index, idxSize, gpuMemcpyHostToDevice));
     gpuErrchk(gpuMemcpy(gpuPanel.val, val, valSize, gpuMemcpyHostToDevice));
+#endif
     return gpuPanel;
 }
 
@@ -314,6 +334,16 @@ template <> __device__ inline void dgf_setThresh<doublecomplex>(doublecomplex *p
    rocsolver_*getrf_npvt divides by zero pivots and yields NaN, whereas the
    CUDA cuSolver path tolerates them.  tinyCount (device int, may be NULL) is
    atomically incremented for each replaced pivot. */
+#ifdef SLU_MI300A
+/* Column-major n x n copy that accepts any GPU-accessible pointer. */
+template <typename T>
+__global__ void diagBlkCopy_kernel(T *dst, int ldd, const T *src, int lda, int n)
+{
+    for (int col = blockIdx.x; col < n; col += gridDim.x)
+        for (int row = threadIdx.x; row < n; row += blockDim.x)
+            dst[(size_t)col * ldd + row] = src[(size_t)col * lda + row];
+}
+#endif
 template <typename T>
 __global__ void diagBlkLU_kernel(T *A, int n, int lda, double thresh,
                                  int replaceTiny, int *tinyCount)
@@ -389,8 +419,13 @@ int_t xlpanel_t<T>::diagFactorGPU(int_t k,
         val, kSupSize, (int)LDA(), (double)thresh, replaceTiny, /*tinyCount=*/nullptr);
 
     /* D2D copy to dDiagBuf on the same stream — correctly ordered after the LU. */
+#ifdef SLU_MI300A
+    diagBlkCopy_kernel<T><<<kSupSize, 256, 0, cuStream>>>(dDiagBuf, (int)LDD, val, (int)LDA(), (int)kSupSize);
+    gpuErrchk(gpuGetLastError());
+#else
     gpuErrchk(gpuMemcpy2DAsync(dDiagBuf, dpitch, val, spitch,
                                width, height, gpuMemcpyDeviceToDevice, cuStream));
+#endif
     gpuErrchk(gpuStreamSynchronize(cuStream));
     return 0;
 }

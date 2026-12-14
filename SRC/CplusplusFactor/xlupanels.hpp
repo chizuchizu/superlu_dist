@@ -489,6 +489,7 @@ struct xLUstruct_t
         /* Yang: Deallocate the lPanelVec[i] and uPanelVec[i] here instead of using destructors ~lpanel_t or ~upanel_t,
         as xlpanel_t/upanel_t is used for holding temporary communication buffers as well. Note that lPanelVec[i].val is not deallocated here as it's pointing to the L data in the C code*/
 
+        /* With unified memory the GPU panels are the host panels: nothing to gpuFree. */
         for (int_t i = 0; i < CEILING(nsupers, Pc); ++i)
             if (i * Pc + mycol < nsupers && isNodeInMyGrid[i * Pc + mycol] == 1)
             {
@@ -496,7 +497,7 @@ struct xLUstruct_t
                     SUPERLU_FREE(lPanelVec[i].index);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
-                        gpuErrchk(gpuFree(lPanelVec_GPU[i].index));
+                        if (lPanelVec_GPU[i].index != lPanelVec[i].index) gpuErrchk(gpuFree(lPanelVec_GPU[i].index));
                     }
                     #endif
                 }
@@ -504,7 +505,7 @@ struct xLUstruct_t
                     // SUPERLU_FREE(lPanelVec[i].val);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
-                        gpuErrchk(gpuFree(lPanelVec_GPU[i].val));
+                        if (lPanelVec_GPU[i].val != lPanelVec[i].val) gpuErrchk(gpuFree(lPanelVec_GPU[i].val));
                     }
                     #endif
                 }
@@ -517,7 +518,7 @@ struct xLUstruct_t
                     SUPERLU_FREE(uPanelVec[i].index);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
-                        gpuErrchk(gpuFree(uPanelVec_GPU[i].index));
+                        if (uPanelVec_GPU[i].index != uPanelVec[i].index) gpuErrchk(gpuFree(uPanelVec_GPU[i].index));
                     }
                     #endif
                 }
@@ -525,7 +526,7 @@ struct xLUstruct_t
                     SUPERLU_FREE(uPanelVec[i].val);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
-                        gpuErrchk(gpuFree(uPanelVec_GPU[i].val));
+                        if (uPanelVec_GPU[i].val != uPanelVec[i].val) gpuErrchk(gpuFree(uPanelVec_GPU[i].val));
                     }
                     #endif
                 }

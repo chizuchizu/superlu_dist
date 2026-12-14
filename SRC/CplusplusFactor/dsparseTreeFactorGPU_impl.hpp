@@ -237,6 +237,7 @@ int_t xLUstruct_t<Ftype>::dPanelBcastGPU(int_t k, int_t offset)
         MPI_Bcast(k_upanel.gpuPanel.index, UidxSendCounts[k], mpi_int_t, krow(k), grid3d->cscp.comm);
         MPI_Bcast(k_upanel.gpuPanel.val, UvalSendCounts[k], get_mpi_type<Ftype>(), krow(k), grid3d->cscp.comm);
         // copy the index to cpu
+        if (k_upanel.index != k_upanel.gpuPanel.index)
         gpuErrchk(gpuMemcpy(k_upanel.index, k_upanel.gpuPanel.index,
                              sizeof(int_t) * UidxSendCounts[k], gpuMemcpyDeviceToHost));
     }
@@ -245,6 +246,7 @@ int_t xLUstruct_t<Ftype>::dPanelBcastGPU(int_t k, int_t offset)
     {
         MPI_Bcast(k_lpanel.gpuPanel.index, LidxSendCounts[k], mpi_int_t, kcol(k), grid3d->rscp.comm);
         MPI_Bcast(k_lpanel.gpuPanel.val, LvalSendCounts[k], get_mpi_type<Ftype>(), kcol(k), grid3d->rscp.comm);
+        if (k_lpanel.index != k_lpanel.gpuPanel.index)
         gpuErrchk(gpuMemcpy(k_lpanel.index, k_lpanel.gpuPanel.index,
                              sizeof(int_t) * LidxSendCounts[k], gpuMemcpyDeviceToHost));
     }

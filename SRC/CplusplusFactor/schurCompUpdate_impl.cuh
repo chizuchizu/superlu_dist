@@ -723,6 +723,13 @@ int_t xLUstruct_t<Ftype>::setLUstruct_GPU()
 
     double tRegion[5];
     size_t useableGPUMem = getGPUMemPerProcs(grid3d->comm);
+#ifdef SLU_MI300A
+    /* The GPU works on host memory, so it must be able to read pageable memory. */
+    int dev = 0, pageable = 0;
+    gpuErrchk(hipGetDevice(&dev));
+    gpuErrchk(hipDeviceGetAttribute(&pageable, hipDeviceAttributePageableMemoryAccess, dev));
+    if (!pageable) ABORT("The MI300A code needs HSA_XNACK=1 in the environment");
+#endif
     /**
      *  Memory is divided into two parts data memory and buffer memory
      *  data memory is used for useful data
@@ -1069,6 +1076,9 @@ int_t xLUstruct_t<Ftype>::setLUstruct_GPU()
 template <typename Ftype>
 int_t xLUstruct_t<Ftype>::copyLUGPUtoHost()
 {
+#ifdef SLU_MI300A
+    gpuErrchk(gpuDeviceSynchronize());  /* the host reads the shared panels directly */
+#endif
 
     for (int_t i = 0; i < CEILING(nsupers, Pc); ++i)
         if (i * Pc + mycol < nsupers && isNodeInMyGrid[i * Pc + mycol] == 1)
