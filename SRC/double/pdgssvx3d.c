@@ -764,6 +764,9 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
     iam = grid->iam;
 
     /* Test the options choices. */
+#ifdef SLU_MI300A
+    const int tiny_before = stat->TinyPivots;
+#endif
     *info = 0;
 
     if ( options->SolveOnly == YES && options->Fact != FACTORED) {
@@ -1397,6 +1400,22 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		    // print other stuff
 		    // if (!grid3d->zscp.Iam)
 		    // 	SCT_printSummary(grid, SCT);
+#ifdef SLU_MI300A
+		    /* The batched GPU kernels replace an exactly zero pivot and only count it.
+		       Without ReplaceTinyPivot the factorization must still report it, as the CPU
+		       path does. Only the count is kept, not the column, so info = n is used then.
+		       All ranks must agree, because the solve phase is collective. */
+		    {
+			int_t linfo = *info > 0 ? (int_t) *info : n + 1, ginfo;
+			if (options->ReplaceTinyPivot != YES && *info == 0 && stat->TinyPivots > tiny_before) {
+			    linfo = n;
+			    printf("(%d) %d zero pivot(s) found on the GPU; set ReplaceTinyPivot to continue\n",
+				   grid3d->iam, (int) (stat->TinyPivots - tiny_before));
+			}
+			MPI_Allreduce(&linfo, &ginfo, 1, mpi_int_t, MPI_MIN, grid3d->comm);
+			if (*info >= 0 && ginfo <= n) *info = (int) ginfo;
+		    }
+#endif
 		    reduceStat(FACT, stat, grid3d);
 		} else /* gpu3dVersion==0, this is the old C code, with less GPU offload */
 #endif /* matching ifdef GPU_ACC */

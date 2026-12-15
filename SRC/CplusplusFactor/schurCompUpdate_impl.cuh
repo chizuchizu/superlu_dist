@@ -1409,3 +1409,6 @@ xupanelGPU_t<Ftype> *xLUstruct_t<Ftype>::copyUpanelsToGPU()
 } /* copyUpanelsToGPU */
 //#endif
 
+#ifdef SLU_MI300A
+#include "slu_lvl.cuh"
+#endif

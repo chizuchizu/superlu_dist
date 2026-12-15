@@ -312,6 +312,13 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
     /*main loop over all the levels*/
     int_t numLA = SUPERLU_MIN(A_gpu.numCudaStreams, getNumLookAhead(options));
 
+    /* First node and first level for the pipeline below. The level loop may have
+       factored the lower levels already. */
+    int_t lvlK0 = 0, lvlL0 = 0;
+#ifdef SLU_MI300A
+#include "slu_lvl_loop.inc"
+#endif
+
 #if (DEBUGlevel >= 1)
     CHECK_MALLOC(grid3d->iam, "Enter dsparseTreeFactorGPU()");
 
@@ -333,7 +340,7 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
         localNumChildrenLeft[i] = 0;
     }
 
-    for (int_t k0 = 0; k0 < nnodes; k0++)
+    for (int_t k0 = lvlK0; k0 < nnodes; k0++)   /* children below lvlK0 are done */
     {
         int_t k = perm_c_supno[k0];
         int_t k_parent = gEtreeInfo->setree[k];
@@ -343,7 +350,7 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
     }
 
     // start the pipeline
-    int_t topoLvl = 0;
+    int_t topoLvl = lvlL0;
     int_t k_st = eTreeTopLims[topoLvl];
     int_t k_end = eTreeTopLims[topoLvl + 1];
 
@@ -359,7 +366,7 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
 
     // TODO: its really the panels that needs to be doubled
     //  everything else can remain as it is
-    int_t winSize = SUPERLU_MIN(numLA / 2, eTreeTopLims[1]);
+    int_t winSize = SUPERLU_MIN(numLA / 2, eTreeTopLims[lvlL0 + 1] - lvlK0);
 
     // printf(". lookahead winSize %d\n", winSize);
 #if ( PRNTlevel >= 1 )    
@@ -367,7 +374,7 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
     fflush(stdout);
 #endif
     
-    for (int k0 = k_st; k0 < winSize; ++k0)
+    for (int k0 = k_st; k0 < k_st + winSize; ++k0)
     {
         int_t k = perm_c_supno[k0];
         int_t offset = k0 % numLA;
@@ -378,7 +385,7 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
         }
     } /*for (int k0 = k_st; k0 < SUPERLU_MIN(k_end, k_st + numLA); ++k0)*/
 
-    int_t k1 = 0;
+    int_t k1 = lvlK0;
     int_t winParity = 0;
     int_t halfWin = numLA / 2;
     while (k1 < nnodes)
