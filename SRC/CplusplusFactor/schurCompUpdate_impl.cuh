@@ -774,6 +774,12 @@ int_t xLUstruct_t<Ftype>::setLUstruct_GPU()
     gpuErrchk(hipGetDevice(&dev));
     gpuErrchk(hipDeviceGetAttribute(&pageable, hipDeviceAttributePageableMemoryAccess, dev));
     if (!pageable) ABORT("The MI300A code needs HSA_XNACK=1 in the environment");
+
+    /* On one process the receive buffers of the panel broadcast are never used
+       (getKLpanel/getKUpanel return the own panel) and no 3D ancestor reduction runs. */
+    const bool noRecvBuf = sluParSetup() && Pr * Pc == 1 && grid3d->zscp.Np == 1;
+#else
+    const bool noRecvBuf = false;
 #endif
     /**
      *  Memory is divided into two parts data memory and buffer memory
@@ -994,10 +1000,15 @@ int_t xLUstruct_t<Ftype>::setLUstruct_GPU()
     /* Sherry: where are these freed ?? */
     for (stream = 0; stream < A_gpu.numCudaStreams; stream++)
     {
+      if (noRecvBuf) {
+        A_gpu.LvalRecvBufs[stream] = NULL; A_gpu.UvalRecvBufs[stream] = NULL;
+        A_gpu.LidxRecvBufs[stream] = NULL; A_gpu.UidxRecvBufs[stream] = NULL;
+      } else {
         gpuErrchk(gpuMalloc(&A_gpu.LvalRecvBufs[stream], sizeof(Ftype) * maxLvalCount));
         gpuErrchk(gpuMalloc(&A_gpu.UvalRecvBufs[stream], sizeof(Ftype) * maxUvalCount));
         gpuErrchk(gpuMalloc(&A_gpu.LidxRecvBufs[stream], sizeof(int_t) * maxLidxCount));
         gpuErrchk(gpuMalloc(&A_gpu.UidxRecvBufs[stream], sizeof(int_t) * maxUidxCount));
+      }
         // allocate the space for diagonal factor on GPU
         gpuErrchk(gpuMalloc(&A_gpu.diagFactWork[stream], sizeof(Ftype) * dfactBufSize));
         gpuErrchk(gpuMalloc(&A_gpu.diagFactInfo[stream], sizeof(int)));
@@ -1093,6 +1104,15 @@ int_t xLUstruct_t<Ftype>::setLUstruct_GPU()
     double tcuStreamCreate=SuperLU_timer_();
     for (stream = 0; stream < A_gpu.numCudaStreams; stream++)
     {
+#ifdef SLU_MI300A
+        /* use the streams and handles that the warm-up thread made in advance */
+        sluPoolStreamCreate(&A_gpu.cuStreams[stream]);
+        sluPoolBlasCreate(&A_gpu.cuHandles[stream]);
+        sluPoolBlasCreate(&A_gpu.lookAheadLHandle[stream]);
+        sluPoolStreamCreate(&A_gpu.lookAheadLStream[stream]);
+        sluPoolBlasCreate(&A_gpu.lookAheadUHandle[stream]);
+        sluPoolStreamCreate(&A_gpu.lookAheadUStream[stream]);
+#else
         gpuStreamCreate(&A_gpu.cuStreams[stream]);
         gpublasCreate(&A_gpu.cuHandles[stream]);
         /*lookAhead buffers and stream*/
@@ -1100,6 +1120,7 @@ int_t xLUstruct_t<Ftype>::setLUstruct_GPU()
         gpuStreamCreate(&A_gpu.lookAheadLStream[stream]);
         gpublasCreate(&A_gpu.lookAheadUHandle[stream]);
         gpuStreamCreate(&A_gpu.lookAheadUStream[stream]);
+#endif
     }
     tcuStreamCreate = SuperLU_timer_() - tcuStreamCreate;
     tRegion[3] = SuperLU_timer_() - tRegion[3];

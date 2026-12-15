@@ -125,7 +125,40 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
     std::vector<int_t> localLidxSendCounts(CEILING(nsupers, Pc), 0);
     std::vector<int_t> localUidxSendCounts(CEILING(nsupers, Pr), 0);
 
-    for (int_t i = 0; i < CEILING(nsupers, Pc); ++i)
+    /* The panels are independent. With SLU_LVL_FIX=1 they are built on all cores of the NUMA
+       node, into one block each for the L indices, U indices and packed U values (instead of
+       2-3 mallocs per supernode). Same values and same layout per panel. */
+    const bool par = sluParSetup();
+    int_t nLp = CEILING(nsupers, Pc), nUp = CEILING(nsupers, Pr);
+    std::vector<size_t> lIdxOff, uIdxOff, uValOff;
+    if (par) {
+        /* sizes first (same formulas as the panel constructors), then one block per kind */
+        lIdxOff.assign(nLp + 1, 0); uIdxOff.assign(nUp + 1, 0); uValOff.assign(nUp + 1, 0);
+        sluParFor(nLp, 1024, true, [&](long i) {
+            if (Lrowind_bc_ptr[i] != NULL && isNodeInMyGrid[i * Pc + mycol] == 1)
+                lIdxOff[i + 1] = LPANEL_HEADER_SIZE + 2 * Lrowind_bc_ptr[i][0] + 1 + Lrowind_bc_ptr[i][1];
+        });
+        sluParFor(nUp, 1024, true, [&](long i) {
+            int_t k = i * Pr + myrow;
+            int_t *usub = Ufstnz_br_ptr[i];
+            if (usub == NULL || isNodeInMyGrid[k] != 1) return;
+            int_t kLastRow = xsup[k + 1], nub = usub[0], p = BR_HEADER, nzc = 0;
+            for (int_t ub = 0; ub < nub; ub++) {
+                int_t gsupc = SuperSize(usub[p]);
+                for (int_t col = 0; col < gsupc; col++)
+                    if (kLastRow - usub[p + UB_DESCRIPTOR + col]) nzc++;
+                p += UB_DESCRIPTOR + gsupc;
+            }
+            uIdxOff[i + 1] = UPANEL_HEADER_SIZE + 2 * nub + 1 + nzc;
+            uValOff[i + 1] = (size_t)nzc * SuperSize(k);
+        });
+        for (int_t i = 0; i < nLp; i++) lIdxOff[i + 1] += lIdxOff[i];
+        for (int_t i = 0; i < nUp; i++) { uIdxOff[i + 1] += uIdxOff[i]; uValOff[i + 1] += uValOff[i]; }
+        blkLidx = (int_t *)SUPERLU_MALLOC(sizeof(int_t) * (lIdxOff[nLp] + 1));
+        blkUidx = (int_t *)SUPERLU_MALLOC(sizeof(int_t) * (uIdxOff[nUp] + 1));
+        blkUval = (Ftype *)SUPERLU_MALLOC(sizeof(Ftype) * (uValOff[nUp] + 1));
+    }
+    sluParFor(nLp, 512, par, [&](long i)
     {
         int_t k0 = i * Pc + mycol;
         if (Lrowind_bc_ptr[i] != NULL && isNodeInMyGrid[k0] == 1)
@@ -134,29 +167,26 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
 
             if (myrow == krow(k0))
                 isDiagIncluded = 1;
-            xlpanel_t<Ftype> lpanel(k0, Lrowind_bc_ptr[i], Lnzval_bc_ptr[i], xsup, isDiagIncluded);
-            lPanelVec[i] = lpanel;
-            maxLvalCount = std::max(lPanelVec[i].nzvalSize(), maxLvalCount);
-            maxLidxCount = std::max(lPanelVec[i].indexSize(), maxLidxCount);
+            lPanelVec[i] = xlpanel_t<Ftype>(k0, Lrowind_bc_ptr[i], Lnzval_bc_ptr[i], xsup,
+                                           isDiagIncluded, blkLidx ? blkLidx + lIdxOff[i] : NULL);
             localLvalSendCounts[i] = lPanelVec[i].nzvalSize();
             localLidxSendCounts[i] = lPanelVec[i].indexSize();
         }
-    }
+    });
 
     // create the vectors
-    for (int_t i = 0; i < CEILING(nsupers, Pr); ++i)
+    sluParFor(nUp, 512, par, [&](long i)
     {
         if (Ufstnz_br_ptr[i] != NULL && isNodeInMyGrid[i * Pr + myrow] == 1)
         {
             int_t globalId = i * Pr + myrow;
-            xupanel_t<Ftype> upanel(globalId, Ufstnz_br_ptr[i], Unzval_br_ptr[i], xsup);
-            uPanelVec[i] = upanel;
-            maxUvalCount = std::max(uPanelVec[i].nzvalSize(), maxUvalCount);
-            maxUidxCount = std::max(uPanelVec[i].indexSize(), maxUidxCount);
+            uPanelVec[i] = xupanel_t<Ftype>(globalId, Ufstnz_br_ptr[i], Unzval_br_ptr[i], xsup,
+                                           blkUidx ? blkUidx + uIdxOff[i] : NULL,
+                                           blkUval ? blkUval + uValOff[i] : NULL);
             localUvalSendCounts[i] = uPanelVec[i].nzvalSize();
             localUidxSendCounts[i] = uPanelVec[i].indexSize();
         }
-    }
+    });
 
     // compute the send sizes
     // send and recv count for 2d comm
@@ -442,14 +472,14 @@ int_t xLUstruct_t<Ftype>::packedU2skyline(LUStruct_type<Ftype> *LUstruct)
     int_t **Ufstnz_br_ptr = LUstruct->Llu->Ufstnz_br_ptr;
     Ftype **Unzval_br_ptr = LUstruct->Llu->Unzval_br_ptr;
 
-    for (int_t i = 0; i < CEILING(nsupers, Pr); ++i)
+    sluParFor(CEILING(nsupers, Pr), 512, sluParSetup(), [&](long i)
     {
         if (Ufstnz_br_ptr[i] != NULL && isNodeInMyGrid[i * Pr + myrow] == 1)
         {
             int_t globalId = i * Pr + myrow;
             uPanelVec[i].packed2skyline(globalId, Ufstnz_br_ptr[i], Unzval_br_ptr[i], xsup);
         }
-    }
+    });
 
     return 0;
 }

@@ -5,6 +5,93 @@
 #include "lupanels_impl.hpp"
 #include "pdgstrf3d_upacked_impl.hpp" //unneeded?
 
+#ifdef SLU_MI300A
+#include <algorithm>
+/* Warm-up thread (SLU_LVL_FIX=1). The first rocBLAS calls of a process load their kernels and
+   take a few tenths of a second, which used to fall on the first GPU panel. This helper does the
+   same kinds of calls on small dummy matrices while the main thread works on the symbolic
+   factorization and the distribution. It also makes the streams and handles for
+   setLUstruct_GPU. It never touches solver data. The main thread joins it before the GPU set-up. */
+__global__ void slu_warm_kernel(int *p) { if (p) *p = 0; }
+static std::thread *sluWarmThread = nullptr;  /* only the main thread reads or changes this */
+static int sluWarmPool = 0;
+static std::vector<hipStream_t> sluWarmStreams;
+static std::vector<hipblasHandle_t> sluWarmHandles;
+
+static void sluWarmBody(int dev, int masterCpu)
+{
+    sluPinAway(masterCpu);
+    hipSetDevice(dev);
+    hipblasHandle_t h;
+    hipStream_t s;
+    hipblasCreate(&h);
+    hipStreamCreateWithFlags(&s, hipStreamNonBlocking);
+    hipblasSetStream(h, s);
+    const int N = 256;
+    const size_t bytes = sizeof(double) * N * N;
+    std::vector<double> unit((size_t)N * N, 0.0);
+    for (int i = 0; i < N; i++) unit[(size_t)i * N + i] = 1.0;
+    double *A, *B, *C;
+    hipMalloc(&A, bytes);
+    hipMalloc(&B, bytes);
+    hipMalloc(&C, bytes);
+    hipMemcpy(A, unit.data(), bytes, hipMemcpyHostToDevice);
+    hipMemcpy(B, unit.data(), bytes, hipMemcpyHostToDevice);
+    hipMemset(C, 0, bytes);
+    hipStreamSynchronize(s);
+    double one = 1.0, zero = 0.0, mone = -1.0;
+    for (int m : {8, 64, 256}) {
+        hipblasDtrsm(h, HIPBLAS_SIDE_RIGHT, HIPBLAS_FILL_MODE_UPPER, HIPBLAS_OP_N, HIPBLAS_DIAG_NON_UNIT,
+                     N, m, &one, A, N, B, N);
+        hipblasDtrsm(h, HIPBLAS_SIDE_LEFT, HIPBLAS_FILL_MODE_LOWER, HIPBLAS_OP_N, HIPBLAS_DIAG_UNIT,
+                     m, N, &one, A, N, B, N);
+    }
+    hipStreamSynchronize(s);
+    const int gm[4][3] = {{8, 8, 8}, {64, 64, 32}, {256, 128, 64}, {256, 256, 256}};
+    for (auto &g : gm)
+        hipblasDgemm(h, HIPBLAS_OP_N, HIPBLAS_OP_N, g[0], g[1], g[2], &one, A, N, B, N, &zero, C, N);
+    hipblasDgemm(h, HIPBLAS_OP_N, HIPBLAS_OP_N, 128, 128, 128, &mone, A, N, B, N, &one, C, N);
+    hipStreamSynchronize(s);
+    hipLaunchKernelGGL(slu_warm_kernel, dim3(1), dim3(1), 0, s, (int *)nullptr);
+    hipStreamSynchronize(s);
+    sluWarmStreams.resize(sluWarmPool); sluWarmHandles.resize(sluWarmPool);
+    for (auto &q : sluWarmStreams) hipStreamCreate(&q);
+    for (auto &q : sluWarmHandles) hipblasCreate(&q);
+    hipFree(A); hipFree(B); hipFree(C);
+    hipblasDestroy(h);
+    hipStreamDestroy(s);
+}
+
+extern "C" {
+    int slu_warm_enabled(void) { return sluParSetup(); }
+    void slu_warm_start(int nstreams)
+    {
+        if (sluWarmThread) return;
+        sluWarmPool = nstreams < 0 ? 0 : 3 * std::min(nstreams, MAX_CUDA_STREAMS);  /* 3 per look-ahead stream */
+        int dev = 0;
+        hipGetDevice(&dev);
+        sluWarmThread = new std::thread(sluWarmBody, dev, sched_getcpu());
+    }
+    void slu_warm_join(void)
+    {
+        if (!sluWarmThread) return;
+        sluWarmThread->join();
+        delete sluWarmThread;
+        sluWarmThread = nullptr;
+        sluPoolStreams.insert(sluPoolStreams.end(), sluWarmStreams.begin(), sluWarmStreams.end());
+        sluPoolHandles.insert(sluPoolHandles.end(), sluWarmHandles.begin(), sluWarmHandles.end());
+        sluWarmStreams.clear(); sluWarmHandles.clear();
+    }
+    /* end of pdgssvx3d: destroy the streams and handles that were not used */
+    void slu_warm_release(void)
+    {
+        for (auto s : sluPoolStreams) hipStreamDestroy(s);
+        for (auto h : sluPoolHandles) hipblasDestroy(h);
+        sluPoolStreams.clear(); sluPoolHandles.clear();
+    }
+}
+#endif
+
 
 extern "C"
 {

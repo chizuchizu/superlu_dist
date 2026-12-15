@@ -2,7 +2,7 @@
 // #include "lupanels.hpp"
 #include "xgstrf2.hpp"
 template <typename Ftype>
-xlpanel_t<Ftype>::xlpanel_t(int_t k, int_t *lsub, Ftype* lval, int_t *xsup, int_t isDiagIncluded)
+xlpanel_t<Ftype>::xlpanel_t(int_t k, int_t *lsub, Ftype* lval, int_t *xsup, int_t isDiagIncluded, int_t *idxBuf)
 {
     // set the value
     val = lval;
@@ -10,7 +10,7 @@ xlpanel_t<Ftype>::xlpanel_t(int_t k, int_t *lsub, Ftype* lval, int_t *xsup, int_
     int_t nzrow = lsub[1];
     int_t lIndexSize = LPANEL_HEADER_SIZE + 2 * nlb + 1 + nzrow;
     //
-    index = (int_t *)SUPERLU_MALLOC(sizeof(int_t) * lIndexSize);
+    index = idxBuf ? idxBuf : (int_t *)SUPERLU_MALLOC(sizeof(int_t) * lIndexSize);
     index[0] = nlb;
     index[1] = nzrow;
     index[2] = isDiagIncluded; //either one or zero

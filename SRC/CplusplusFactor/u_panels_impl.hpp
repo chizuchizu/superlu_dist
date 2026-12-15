@@ -2,7 +2,7 @@
 // #include "lupanels.hpp"
 
 template <typename Ftype>
-xupanel_t<Ftype>::xupanel_t(int_t k, int_t *usub, Ftype *uval, int_t *xsup)
+xupanel_t<Ftype>::xupanel_t(int_t k, int_t *usub, Ftype *uval, int_t *xsup, int_t *idxBuf, Ftype *valBuf)
 {
     int_t kSupSz = SuperSize(k);
     int_t kLastRow = xsup[k + 1];
@@ -27,8 +27,8 @@ xupanel_t<Ftype>::xupanel_t(int_t k, int_t *usub, Ftype *uval, int_t *xsup)
 
     int_t uIndexSize = UPANEL_HEADER_SIZE + 2 * nub + 1 + nonZeroCols;
     //Allocating the index and val
-    index = (int_t*) SUPERLU_MALLOC(sizeof(int_t) * uIndexSize);
-    val = (Ftype *)SUPERLU_MALLOC(sizeof(Ftype) * nonZeroCols * kSupSz);
+    index = idxBuf ? idxBuf : (int_t*) SUPERLU_MALLOC(sizeof(int_t) * uIndexSize);
+    val = valBuf ? valBuf : (Ftype *)SUPERLU_MALLOC(sizeof(Ftype) * nonZeroCols * kSupSz);
     index[0] = nub;
     index[1] = nonZeroCols;
     index[2] = kSupSz;

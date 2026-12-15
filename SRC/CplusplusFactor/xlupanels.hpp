@@ -48,7 +48,7 @@ public:
 #endif
     // bool isDiagIncluded;
 
-    xlpanel_t(int_t k, int_t *lsub, Ftype *nzval, int_t *xsup, int_t isDiagIncluded);
+    xlpanel_t(int_t k, int_t *lsub, Ftype *nzval, int_t *xsup, int_t isDiagIncluded, int_t *idxBuf = NULL);
 
     // default constuctor
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
@@ -230,7 +230,7 @@ public:
 #endif
 
     // xupanel_t(int_t *usub, Ftype *uval);
-    xupanel_t(int_t k, int_t *usub, Ftype *uval, int_t *xsup);
+    xupanel_t(int_t k, int_t *usub, Ftype *uval, int_t *xsup, int_t *idxBuf = NULL, Ftype *valBuf = NULL);
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
     xupanel_t() : gpuPanel(NULL, NULL)
     {
@@ -397,6 +397,9 @@ struct xLUstruct_t
     int nThreads;
     int_t *indirect, *indirectRow, *indirectCol;
     Ftype *bigV; // size = THREAD_Size*ldt*ldt
+    /* one block each for all L indices, U indices and packed U values */
+    int_t *blkLidx = NULL, *blkUidx = NULL;
+    Ftype *blkUval = NULL;
     int *isNodeInMyGrid;
     threshPivValType<Ftype> thresh;
     int *info; 
@@ -495,16 +498,18 @@ struct xLUstruct_t
     ~xLUstruct_t()
     {
         superlu_acc_offload = get_acc_offload(options);
+        const bool parFree = sluParSetup();
 
         /* Yang: Deallocate the lPanelVec[i] and uPanelVec[i] here instead of using destructors ~lpanel_t or ~upanel_t,
         as xlpanel_t/upanel_t is used for holding temporary communication buffers as well. Note that lPanelVec[i].val is not deallocated here as it's pointing to the L data in the C code*/
 
-        /* With unified memory the GPU panels are the host panels: nothing to gpuFree. */
-        for (int_t i = 0; i < CEILING(nsupers, Pc); ++i)
+        /* Panels built into blocks are freed as three blocks, others one by one. With unified
+           memory the GPU panels are the host panels, so there is nothing to gpuFree. */
+        sluParFor(CEILING(nsupers, Pc), 1024, parFree && !blkLidx, [&](long i) {
             if (i * Pc + mycol < nsupers && isNodeInMyGrid[i * Pc + mycol] == 1)
             {
                 if (lPanelVec[i].index){
-                    SUPERLU_FREE(lPanelVec[i].index);
+                    if (!blkLidx) SUPERLU_FREE(lPanelVec[i].index);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
                         if (lPanelVec_GPU[i].index != lPanelVec[i].index) gpuErrchk(gpuFree(lPanelVec_GPU[i].index));
@@ -520,12 +525,13 @@ struct xLUstruct_t
                     #endif
                 }
             }
+        });
 
-        for (int_t i = 0; i < CEILING(nsupers, Pr); ++i)
+        sluParFor(CEILING(nsupers, Pr), 1024, parFree && !blkUidx, [&](long i) {
             if (i * Pr + myrow < nsupers && isNodeInMyGrid[i * Pr + myrow] == 1)
             {
                 if (uPanelVec[i].index){
-                    SUPERLU_FREE(uPanelVec[i].index);
+                    if (!blkUidx) SUPERLU_FREE(uPanelVec[i].index);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
                         if (uPanelVec_GPU[i].index != uPanelVec[i].index) gpuErrchk(gpuFree(uPanelVec_GPU[i].index));
@@ -533,7 +539,7 @@ struct xLUstruct_t
                     #endif
                 }
                 if (uPanelVec[i].val){
-                    SUPERLU_FREE(uPanelVec[i].val);
+                    if (!blkUval) SUPERLU_FREE(uPanelVec[i].val);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
                         if (uPanelVec_GPU[i].val != uPanelVec[i].val) gpuErrchk(gpuFree(uPanelVec_GPU[i].val));
@@ -541,6 +547,21 @@ struct xLUstruct_t
                     #endif
                 }
             }
+        });
+        if (blkLidx || blkUidx || blkUval) {
+            /* Unmapping these large regions takes time and nothing reads them any more,
+               so a detached thread does it. */
+            int_t *a = blkLidx, *b = blkUidx; Ftype *c = blkUval;
+            int mcpu = sched_getcpu();
+            auto release = [a, b, c]() {
+                if (a) SUPERLU_FREE(a);
+                if (b) SUPERLU_FREE(b);
+                if (c) SUPERLU_FREE(c);
+            };
+            if (parFree) std::thread([release, mcpu]() { sluPinAway(mcpu); release(); }).detach();
+            else release();
+            blkLidx = blkUidx = NULL; blkUval = NULL;
+        }
 
         delete[] lPanelVec;
         delete[] uPanelVec;

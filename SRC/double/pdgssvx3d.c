@@ -34,6 +34,13 @@ at the top-level directory.
 #include "superlu_ddefs.h"
 //#include "TRF3dV100/superlu_summit.h"
 #include "superlu_upacked.h"
+#ifdef SLU_MI300A
+/* CplusplusFactor/LUgpuCHandle_interface_impl.cu */
+extern int slu_warm_enabled(void);
+extern void slu_warm_start(int nstreams);
+extern void slu_warm_join(void);
+extern void slu_warm_release(void);
+#endif
 
 /* Device-resident batch factorization for pattern-reuse steps.  On by
    default for batchCount > 0; SLU_BATCH_DEVRES=0 restores the single-shot
@@ -817,6 +824,15 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
        B is then aliased to B2d for the following 2D solve;
     */
     double tph_in = SuperLU_timer_();
+#ifdef SLU_MI300A
+    /* Start the rocBLAS warm-up thread (SLU_LVL_FIX=1), so that the cost of the first calls
+       overlaps the symbolic factorization and the distribution. It must not run during the
+       column ordering: together with METIS it changed the permutation that METIS returned.
+       So with Fact == DOFACT it starts after the ordering, or just before the factorization. */
+    const int warm = options->Fact != FACTORED && options->SolveOnly != YES && gpu3dVersion == 1 &&
+                     options->batchCount == 0 && get_acc_offload(options) && slu_warm_enabled();
+    if (warm && options->Fact != DOFACT) slu_warm_start(getNumLookAhead(options));
+#endif
     /* Batched pattern-reuse step whose device L/U the wrapper has already
        filled from the caller's values: A (the stacked host copy) is stale
        and must not be read, so only B is gathered (as for a FACTORED call). */
@@ -1055,6 +1071,9 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 	    }
 
 	    stat->utime[COLPERM] = SuperLU_timer_() - t;
+#ifdef SLU_MI300A
+	    if (warm && parSymbFact == NO) slu_warm_start(getNumLookAhead(options));
+#endif
 
 	    /* Compute the elimination tree of Pc*(A'+A)*Pc' or Pc*A'*A*Pc'
 	       (a.k.a. column etree), depending on the choice of ColPerm.
@@ -1135,6 +1154,10 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
        grid layer 0 would never reach. */
     MPI_Bcast(&symb_linfo, 1, mpi_int_t, 0, grid3d->zscp.comm);
     if ( symb_linfo > 0 ) {
+#ifdef SLU_MI300A
+        slu_warm_join();
+        slu_warm_release();
+#endif
 	*info = symb_linfo;
 	return;
     }
@@ -1333,6 +1356,10 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		    if(options->batchCount == 0)
 		    {
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
+#ifdef SLU_MI300A
+                        if (warm) slu_warm_start(getNumLookAhead(options));  /* if not started yet */
+                        slu_warm_join();
+#endif
                         dLUgpu_Handle dLUgpu = dCreateLUgpuHandle(nsupers, ldt, trf3Dpartition, LUstruct, grid3d,
 					  SCT, options, stat, thresh, info);
 
@@ -2336,6 +2363,9 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 	B = A3d->B3d;		 // B is now assigned back to B3d on return
 	A->Store = Astore3d; // restore Astore to 3D
 
+#ifdef SLU_MI300A
+    if (warm) { slu_warm_join(); slu_warm_release(); }   /* never leave the helper running */
+#endif
     tph[7] = SuperLU_timer_();
     /* Phase times of this call, on process 0 with PrintStat only.  A phase
        that the call skipped (FACTORED, nrhs = 0) has no mark: give it the
