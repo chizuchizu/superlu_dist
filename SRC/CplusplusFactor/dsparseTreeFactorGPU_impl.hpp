@@ -32,6 +32,33 @@ int_t xLUstruct_t<Ftype>::dDFactPSolveGPU(int_t k, int_t offset, diagFactBufs_ty
     gpublasHandle_t cubHandle = A_gpu.cuHandles[offset];
     gpuStream_t cuStream = A_gpu.cuStreams[offset];
 
+#ifdef SLU_MI300A
+    /* The panels are shared with the GPU, so the CPU can factor a small supernode in
+       place: diagonal LU and both triangular solves, without a copy, a GPU launch or a
+       synchronization. One process per 2D layer only (no diagonal broadcast). */
+    {
+        static const int maxWidth = sluEnvInt("SLU_V3_CPU_MAX", 64);
+        xlpanel_t<Ftype> &lp = lPanelVec[g2lCol(k)];
+        if (Pr * Pc == 1 && ksupc <= maxWidth && lp.gpuPanel.val == lp.val)
+        {
+            xupanel_t<Ftype> &up = uPanelVec[g2lRow(k)];
+            if (!lp.isEmpty())
+            {
+                lp.diagFactor(k, dFBufs[offset]->BlockUFactor, ksupc, thresh, xsup, options, stat, info);
+                stat->ops[FACT] += 2.0/3.0 * ksupc * ksupc;
+                up.panelSolve(ksupc, lp.blkPtr(0), lp.LDA());
+                lp.panelSolve(ksupc, lp.blkPtr(0), lp.LDA());
+                if (up.nzvalSize() > 0) stat->ops[FACT] += ksupc * ksupc * up.nzcols();
+                if (lp.nzvalSize() > 0) stat->ops[FACT] += ksupc * ksupc * lp.nzrows();
+            }
+            cpuPanels++;
+            SCT->tDiagFactorPanelSolve += (SuperLU_timer_() - t0);
+            return 0;
+        }
+        gpuPanels++;
+    }
+#endif
+
     /*======= Diagonal Factorization ======*/
     if (iam == procIJ(k, k))
     {
@@ -46,6 +73,14 @@ int_t xLUstruct_t<Ftype>::dDFactPSolveGPU(int_t k, int_t offset, diagFactBufs_ty
         /* HIP path: no-pivot dense GPU LU via a custom on-device kernel with
            tiny/zero-pivot replacement (rocSOLVER's getrf_npvt would NaN on the
            singular diagonal blocks of ill-conditioned matrices).  Runs on cuStream. */
+#ifdef SLU_MI300A
+        if (Pr * Pc == 1 && lPanelVec[g2lCol(k)].gpuPanel.val == lPanelVec[g2lCol(k)].val) {
+            /* async GPU scatters may still write this panel's diagonal block */
+            if (slu_gpu_scatter_pending) { gpuErrchk(gpuDeviceSynchronize()); slu_gpu_scatter_pending = false; }
+            lPanelVec[g2lCol(k)].diagFactorCPUtoGPU(k, cuStream, A_gpu.dFBufs[offset], ksupc,
+                                                     dFBufs[offset]->BlockUFactor, thresh, xsup, options, stat, info);
+        } else
+#endif
         lPanelVec[g2lCol(k)].diagFactorGPU(k,
                                            cuStream,
                                            A_gpu.dFBufs[offset], ksupc,   // GPU pointers
@@ -505,6 +540,11 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
     CHECK_MALLOC(grid3d->iam, "Exit dsparseTreeFactorGPU()");
 #endif
 
+#ifdef SLU_MI300A
+    if (!iam && options->PrintStat == YES)
+        printf("MI300A pipeline: panels cpu=%ld gpu=%ld, Schur updates cpu=%ld gpu=%ld\n",
+               cpuPanels, gpuPanels, cpuSchur, gpuSchur);
+#endif
     return 0;
 } /* dsparseTreeFactorGPU */
 

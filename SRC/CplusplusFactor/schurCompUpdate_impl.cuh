@@ -10,6 +10,7 @@
 #include <thrust/extrema.h>
 #include <thrust/transform_reduce.h>
 #include <thrust/functional.h>
+#include <vector>
 #include "superlu_ddefs.h"
 #include "lupanels_GPU.cuh"
 // #include "lupanels.hpp"
@@ -19,6 +20,12 @@
 #define USABLE_GPU_MEM_FRACTION 0.9
 
 size_t getGPUMemPerProcs(MPI_Comm baseCommunicator);
+
+#ifdef SLU_MI300A
+/* True while an asynchronous GPU scatter may still be writing to L or U panels.
+   The CPU must synchronize the device before it touches a panel. */
+inline bool slu_gpu_scatter_pending = true;
+#endif
 
 template <typename Ftype>
 __global__ void indirectCopy(Ftype *dest, Ftype *src, int_t *idx, int n)
@@ -337,6 +344,9 @@ void scatterGPU_driver(
     dim3 dimGrid(iEnd - iSt, jEnd - jSt);
     size_t sharedMemorySize = 3 * maxSuperSize * sizeof(int_t);
 
+#ifdef SLU_MI300A
+    slu_gpu_scatter_pending = true;
+#endif
     scatterGPU<Ftype><<<dimGrid, dimBlock, sharedMemorySize, cuStream>>>(
         iSt, jSt, gemmBuff, LDgemmBuff, lpanel, upanel, dA
     );
@@ -572,10 +582,42 @@ int_t xLUstruct_t<Ftype>::dSchurCompUpdatePartGPU(
     if (iSt >= iEnd || jSt >= jEnd)
         return 0;
 
-    gpublasSetStream(handle, cuStream);
     int gemm_m = lpanel.stRow(iEnd) - lpanel.stRow(iSt);
     int gemm_n = upanel.stCol(jEnd) - upanel.stCol(jSt);
     int gemm_k = supersize(k);
+
+#ifdef SLU_MI300A
+    /* A small Schur update is done on the CPU in place: one host GEMM over the whole
+       L-row x U-column range (as on the GPU path), then a scatter per block. GPU scatters
+       into ancestor panels may run on other streams, so synchronize first if one is pending. */
+    {
+        static const long long maxOps = sluEnvInt("SLU_V4_SCU_MAX", 262144);
+        if (Pr * Pc == 1 && (long long)gemm_m * gemm_n * gemm_k <= maxOps &&
+            lpanel.gpuPanel.val == lpanel.val && upanel.gpuPanel.val == upanel.val)
+        {
+            if (slu_gpu_scatter_pending) { gpuErrchk(gpuDeviceSynchronize()); slu_gpu_scatter_pending = false; }
+            static thread_local std::vector<Ftype> buf;
+            size_t need = (size_t)gemm_m * gemm_n;
+            if (buf.size() < need) buf.resize(need);
+            Ftype *V = buf.data();
+            superlu_gemm<Ftype>("N", "N", gemm_m, gemm_n, gemm_k, one<Ftype>(),
+                                lpanel.blkPtr(iSt), lpanel.LDA(),
+                                upanel.blkPtr(jSt), upanel.LDA(), zeroT<Ftype>(), V, gemm_m);
+            int_t r0 = lpanel.stRow(iSt), c0 = upanel.stCol(jSt);
+            for (int_t ii = iSt; ii < iEnd; ii++)
+                for (int_t jj = jSt; jj < jEnd; jj++)
+                    dScatter(lpanel.nbrow(ii), upanel.nbcol(jj), lpanel.gid(ii), upanel.gid(jj),
+                             V + (lpanel.stRow(ii) - r0) + (size_t)gemm_m * (upanel.stCol(jj) - c0),
+                             gemm_m, lpanel.rowList(ii), upanel.colList(jj));
+            stat->ops[FACT] += 2 * gemm_m * gemm_n * gemm_k + gemm_m * gemm_n;
+            cpuSchur++;
+            return 0;
+        }
+        gpuSchur++;
+    }
+#endif
+
+    gpublasSetStream(handle, cuStream);
     Ftype alpha = one<Ftype>();
     Ftype beta = zeroT<Ftype>();
 #ifndef NDEBUG
@@ -600,6 +642,9 @@ int_t xLUstruct_t<Ftype>::dSchurCompUpdatePartGPU(
     dim3 dimGrid(iEnd - iSt, jEnd - jSt);
     size_t sharedMemorySize = 3 * A_gpu.maxSuperSize * sizeof(int_t);
 
+#ifdef SLU_MI300A
+    slu_gpu_scatter_pending = true;
+#endif
     scatterGPU<Ftype><<<dimGrid, dimBlock, sharedMemorySize, cuStream>>>(
         iSt, jSt,
         gemmBuff, gemm_m,

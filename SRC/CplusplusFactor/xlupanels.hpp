@@ -28,6 +28,7 @@ at the top-level directory.
 #include "commWrapper.hpp"
 #include "anc25d.hpp"
 #include "luAuxStructTemplated.hpp"
+#include "slu_threads.hpp"
 // class lpanelGPU_t;
 // class upanelGPU_t;
 #define GLOBAL_BLOCK_NOT_FOUND -1
@@ -195,6 +196,13 @@ public:
                         threshPivValType<Ftype> thresh, int_t *xsup,
                         superlu_dist_options_t *options,
                         SuperLUStat_t *stat, int *info);
+#ifdef SLU_MI300A
+    /* LU of the diagonal block on the CPU, in the shared panel. The GPU then copies it
+       into dDiagBuf for its triangular solves. */
+    int_t diagFactorCPUtoGPU(int_t k, gpuStream_t cuStream, Ftype *dDiagBuf, int_t LDD,
+                             Ftype *hostUBlk, threshPivValType<Ftype> thresh, int_t *xsup,
+                             superlu_dist_options_t *options, SuperLUStat_t *stat, int *info);
+#endif
 #endif /* HAVE_HIP */
 
     Ftype *blkPtrGPU(int k)
@@ -381,6 +389,8 @@ struct xLUstruct_t
     gridinfo3d_t *grid3d;
     gridinfo_t *grid;
     int_t iam, Pc, Pr, myrow, mycol, ldt;
+    long cpuPanels = 0, gpuPanels = 0;  /* where the panels were factored */
+    long cpuSchur = 0, gpuSchur = 0;    /* where the Schur updates ran */
     int_t *xsup;
     int_t nsupers;
     // variables for scattering ldt*THREAD_Size

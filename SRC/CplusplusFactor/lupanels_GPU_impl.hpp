@@ -395,6 +395,22 @@ __global__ void diagBlkLU_kernel(T *A, int n, int lda, double thresh,
 
    The factorization and the D2D copy into dDiagBuf both run on cuStream, so
    they are correctly ordered with the rest of the panel's GPU work. */
+#ifdef SLU_MI300A
+template <typename T>
+int_t xlpanel_t<T>::diagFactorCPUtoGPU(int_t k, gpuStream_t cuStream, T *dDiagBuf, int_t LDD,
+                                       T *hostUBlk, threshPivValType<T> thresh, int_t *xsup,
+                                       superlu_dist_options_t *options, SuperLUStat_t *stat, int *info)
+{
+    if (isEmpty()) return 0;
+    int kSupSize = SuperSize(k);
+    diagFactor(k, hostUBlk, kSupSize, thresh, xsup, options, stat, info);   /* in place on the host panel */
+    diagBlkCopy_kernel<T><<<kSupSize, 256, 0, cuStream>>>(dDiagBuf, (int)LDD, blkPtrGPU(0), (int)LDA(), kSupSize);
+    gpuErrchk(gpuGetLastError());
+    gpuErrchk(gpuStreamSynchronize(cuStream));
+    return 0;
+}
+#endif
+
 template <typename T>
 int_t xlpanel_t<T>::diagFactorGPU(int_t k,
                                   gpuStream_t cuStream,
