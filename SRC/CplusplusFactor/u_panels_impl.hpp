@@ -52,7 +52,9 @@ xupanel_t<Ftype>::xupanel_t(int_t k, int_t *usub, Ftype *uval, int_t *xsup, int_
             int_t segsize = kLastRow - usub[usubPtr + UB_DESCRIPTOR + col];
             if (segsize)
             {
-                for(int row=0; row<kSupSz; row++)
+                if (val == uval && segsize != kSupSz)
+                    ABORT("Shared U requires full-height nonempty segments");
+                if (val != uval) for(int row=0; row<kSupSz; row++)
                 {
                     if(row<kSupSz-segsize)
                         val[dstUvalPtr++] = zeroT<Ftype>();

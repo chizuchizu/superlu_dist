@@ -327,3 +327,7 @@ extern "C"
         
     }
 }
+
+#ifdef SLU_MI300A
+#include "slu_leaf_pipe.cuh"
+#endif

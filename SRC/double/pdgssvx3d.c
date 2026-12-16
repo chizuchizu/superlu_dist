@@ -32,15 +32,18 @@ at the top-level directory.
 */
 
 #include "superlu_ddefs.h"
+#include "slu_leaf_pipe.h"
 //#include "TRF3dV100/superlu_summit.h"
 #include "superlu_upacked.h"
 #include "slu_parallel.h"
 #ifdef SLU_MI300A
 extern float slu_distribute_panels(superlu_dist_options_t *, int_t, SuperMatrix *,
-    dScalePermstruct_t *, Glu_freeable_t *, dLUstruct_t *, gridinfo3d_t *, int);
+    dScalePermstruct_t *, Glu_freeable_t *, dLUstruct_t *, gridinfo3d_t *, int, slu_leaf_pipe *);
 /* CplusplusFactor/LUgpuCHandle_interface_impl.cu */
 extern float slu_factor_with_dist(dLUgpu_Handle, superlu_dist_options_t *, int_t,
                                   dLUstruct_t *, gridinfo_t *);
+extern dLUgpu_Handle slu_create_prepared(int_t, int_t, dLUstruct_t *, gridinfo3d_t *, SCT_t *,
+    superlu_dist_options_t *, SuperLUStat_t *, int *, slu_leaf_pipe *);
 extern int slu_warm_enabled(void);
 extern void slu_warm_start(int nstreams);
 extern void slu_warm_join(void);
@@ -839,11 +842,14 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
                      options->batchCount == 0 && get_acc_offload(options) && slu_warm_enabled();
     if (warm && options->Fact != DOFACT) slu_warm_start(getNumLookAhead(options));
 
-    /* One process layer, solve on the CPU: build the solve metadata during the
-       factorization (SLU_OVERLAP_DIST). */
+    /* One process layer, solve on the CPU: factor the first panels during the distribution
+       (SLU_PIPE_LEAVES, SLU_SHARED_U) and build the solve metadata during the factorization
+       (SLU_OVERLAP_DIST). */
+    slu_leaf_pipe pipe = {0};
     const int panelPath = options->Fact == DOFACT &&
         options->SolveOnly != YES && gpu3dVersion == 1 && options->batchCount == 0 &&
         grid3d->zscp.Np == 1 && get_acc_offload(options) && !get_acc_solve();
+    const int sharePanels = panelPath && slu_env("SLU_SHARED_U");
     int deferDist = panelPath && slu_env("SLU_OVERLAP_DIST") && slu_threads_on("TRSCOMM");
     if (deferDist && (grid->nprow > 1 || grid->npcol > 1)) {
         /* The worker exchanges solve-tree metadata while the main thread broadcasts
@@ -1279,10 +1285,13 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		    dist_mem_use = 0;
 		} else
 #ifdef SLU_MI300A
-                if (deferDist && parSymbFact == NO)
+                if ((deferDist || sharePanels) && parSymbFact == NO) {
+                    /* one layer: no other layer contributes to anorm */
+                    pipe.thresh = smach_dist("Epsilon") * anorm;
                     dist_mem_use = slu_distribute_panels(options, n, A, ScalePermstruct,
-                                                         Glu_freeable, LUstruct, grid3d, 1);
-                else
+                                                         Glu_freeable, LUstruct, grid3d, deferDist, &pipe);
+                    stat->TinyPivots += pipe.tiny;
+                } else
 #endif
                 dist_mem_use = pddistribute3d(options, n, A, ScalePermstruct,
 					    Glu_freeable, LUstruct, grid3d);
@@ -1391,7 +1400,14 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
                                       grid->nprow == 1 && grid->npcol == 1))
                             slu_warm_join();
 #endif
-                        dLUgpu_Handle dLUgpu = dCreateLUgpuHandle(nsupers, ldt, trf3Dpartition, LUstruct, grid3d,
+                        dLUgpu_Handle dLUgpu;
+#ifdef SLU_MI300A
+                        if (pipe.prepared || pipe.shared_u)
+                            dLUgpu = slu_create_prepared(nsupers, ldt, LUstruct, grid3d, SCT,
+                                                         options, stat, info, &pipe);
+                        else
+#endif
+                            dLUgpu = dCreateLUgpuHandle(nsupers, ldt, trf3Dpartition, LUstruct, grid3d,
 					  SCT, options, stat, thresh, info);
 
 			/* call pdgstrf3d() in C++ code */

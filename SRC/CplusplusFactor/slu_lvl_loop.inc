@@ -15,7 +15,7 @@
             xlpanel_t<Ftype> &first = lPanelVec[g2lCol(perm_c_supno[0])];
             lvlOk = !first.isEmpty() && first.gpuPanel.val == first.val;
         }
-        if (warmNodes && !lvlOk) ABORT("Early panels need the level loop");
+        if ((warmNodes || leafPanels) && !lvlOk) ABORT("Early panels need the level loop");
         if (lvlOk) {
             gpuStream_t s0 = A_gpu.cuStreams[0];
             /* node lists: plain host memory read by the GPU; each level writes its own
@@ -49,6 +49,9 @@
                         rest.push_back(k);
                 }
                 size_t nel = cls[0].size() + cls[1].size() + cls[2].size();
+                const bool factored = lvl == 0 && leafPanels;   /* panels done during the distribution */
+                if (factored && (warmNodes || nel != (size_t)leafPanels || nel < SLU_LVL_MINB))
+                    ABORT("Leaf panels do not match the first level");
                 if (nel < SLU_LVL_MINB && !partial) {
                     lvlK0 = kb; lvlL0 = lvl; handoff = true; break;
                 }
@@ -67,8 +70,9 @@
                     for (int c = 0; c < 3; c++) {
                         if (cls[c].empty()) continue;
                         std::copy(cls[c].begin(), cls[c].end(), seg + cnt);
-                        sluLvlLaunchPanels(width[c], (int)cls[c].size(), dA_gpu, seg + cnt, (double)thresh,
-                                           replaceTiny, tiny, s0);
+                        if (!factored)
+                            sluLvlLaunchPanels(width[c], (int)cls[c].size(), dA_gpu, seg + cnt, (double)thresh,
+                                               replaceTiny, tiny, s0);
                         cnt += cls[c].size();
                     }
                     sluLvlLaunchSchur((int)cnt, A_gpu.maxSuperSize, dA_gpu, seg, s0);

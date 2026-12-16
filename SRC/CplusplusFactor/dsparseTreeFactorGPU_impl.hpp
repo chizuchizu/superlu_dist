@@ -360,7 +360,19 @@ int_t xLUstruct_t<Ftype>::dsparseTreeFactorGPU(
         int_t k = perm_c_supno[k0];
         int_t offset = 0;
         // dDiagFactorPanelSolveGPU(k, offset, dFBufs);
-        dDFactPSolveGPU(k, offset, dFBufs);
+        if (distLeafWidth && topoLvl == 0 && supersize(k) <= distLeafWidth) {
+            // The distribution kernels completed both triangular solves.
+            // Keep the same broadcasts and Schur updates below.
+            double w = supersize(k);
+            if (iam == procIJ(k,k)) stat->ops[FACT] += 2.0/3.0 * w * w;
+            if (myrow == krow(k) && !uPanelVec[g2lRow(k)].isEmpty())
+                stat->ops[FACT] += w * w * uPanelVec[g2lRow(k)].nzcols();
+            if (mycol == kcol(k) && !lPanelVec[g2lCol(k)].isEmpty())
+                stat->ops[FACT] += w * w * lPanelVec[g2lCol(k)].nzrows();
+            ++gpuPanels;
+        } else {
+            dDFactPSolveGPU(k, offset, dFBufs);
+        }
         donePanelSolve[k0] = 1;
     }
 

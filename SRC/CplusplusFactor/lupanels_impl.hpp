@@ -87,7 +87,7 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
                              gridinfo3d_t *grid3d_in,
                              SCT_t *SCT_, superlu_dist_options_t *options_,
                              SuperLUStat_t *stat_, 
-                             threshPivValType<Ftype> thresh_, int *info_) :
+                             threshPivValType<Ftype> thresh_, int *info_, sluPrepared<Ftype> *packed, bool aliasU) :
                              nsupers(nsupers_), trf3Dpartition(trf3Dpartition_),
                              ldt(ldt_), /* maximum supernode size */
 			     grid3d(grid3d_in), SCT(SCT_),
@@ -113,8 +113,8 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
     Ftype **Lnzval_bc_ptr = LUstruct->Llu->Lnzval_bc_ptr;
     Ftype **Unzval_br_ptr = LUstruct->Llu->Unzval_br_ptr;
 
-    lPanelVec = new xlpanel_t<Ftype>[CEILING(nsupers, Pc)];
-    uPanelVec = new xupanel_t<Ftype>[CEILING(nsupers, Pr)];
+    lPanelVec = packed ? packed->l : new xlpanel_t<Ftype>[CEILING(nsupers, Pc)];
+    uPanelVec = packed ? packed->u : new xupanel_t<Ftype>[CEILING(nsupers, Pr)];
     // create the lvectors
     maxLvalCount = 0;
     maxLidxCount = 0;
@@ -132,7 +132,14 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
     const bool par = sluParSetup();
     int_t nLp = CEILING(nsupers, Pc), nUp = CEILING(nsupers, Pr);
     std::vector<size_t> lIdxOff, uIdxOff, uValOff;
-    if (par) {
+    sharedU = aliasU;
+    if (packed) {
+        blkLidx = packed->lidx;
+        blkUidx = packed->uidx;
+        blkUval = packed->uval;
+        sharedU = packed->sharedU;
+        leafPanels = packed->leaves;
+    } else if (par) {
         /* sizes first (same formulas as the panel constructors), then one block per kind */
         lIdxOff.assign(nLp + 1, 0); uIdxOff.assign(nUp + 1, 0); uValOff.assign(nUp + 1, 0);
         sluParFor(nLp, 1024, true, [&](long i) {
@@ -143,6 +150,10 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
             int_t k = i * Pr + myrow;
             int_t *usub = Ufstnz_br_ptr[i];
             if (usub == NULL || isNodeInMyGrid[k] != 1) return;
+            if (sharedU) {
+                uIdxOff[i + 1] = UPANEL_HEADER_SIZE + 2 * usub[0] + 1 + usub[1] / SuperSize(k);
+                return;
+            }
             int_t kLastRow = xsup[k + 1], nub = usub[0], p = BR_HEADER, nzc = 0;
             for (int_t ub = 0; ub < nub; ub++) {
                 int_t gsupc = SuperSize(usub[p]);
@@ -157,7 +168,7 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
         for (int_t i = 0; i < nUp; i++) { uIdxOff[i + 1] += uIdxOff[i]; uValOff[i + 1] += uValOff[i]; }
         blkLidx = (int_t *)SUPERLU_MALLOC(sizeof(int_t) * (lIdxOff[nLp] + 1));
         blkUidx = (int_t *)SUPERLU_MALLOC(sizeof(int_t) * (uIdxOff[nUp] + 1));
-        blkUval = (Ftype *)SUPERLU_MALLOC(sizeof(Ftype) * (uValOff[nUp] + 1));
+        if (!sharedU) blkUval = (Ftype *)SUPERLU_MALLOC(sizeof(Ftype) * (uValOff[nUp] + 1));
     }
     sluParFor(nLp, 512, par, [&](long i)
     {
@@ -168,8 +179,9 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
 
             if (myrow == krow(k0))
                 isDiagIncluded = 1;
-            lPanelVec[i] = xlpanel_t<Ftype>(k0, Lrowind_bc_ptr[i], Lnzval_bc_ptr[i], xsup,
-                                           isDiagIncluded, blkLidx ? blkLidx + lIdxOff[i] : NULL);
+            if (!packed)
+                lPanelVec[i] = xlpanel_t<Ftype>(k0, Lrowind_bc_ptr[i], Lnzval_bc_ptr[i], xsup,
+                                               isDiagIncluded, blkLidx ? blkLidx + lIdxOff[i] : NULL);
             localLvalSendCounts[i] = lPanelVec[i].nzvalSize();
             localLidxSendCounts[i] = lPanelVec[i].indexSize();
         }
@@ -181,9 +193,10 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
         if (Ufstnz_br_ptr[i] != NULL && isNodeInMyGrid[i * Pr + myrow] == 1)
         {
             int_t globalId = i * Pr + myrow;
-            uPanelVec[i] = xupanel_t<Ftype>(globalId, Ufstnz_br_ptr[i], Unzval_br_ptr[i], xsup,
-                                           blkUidx ? blkUidx + uIdxOff[i] : NULL,
-                                           blkUval ? blkUval + uValOff[i] : NULL);
+            if (!packed)
+                uPanelVec[i] = xupanel_t<Ftype>(globalId, Ufstnz_br_ptr[i], Unzval_br_ptr[i], xsup,
+                                               blkUidx ? blkUidx + uIdxOff[i] : NULL,
+                                               sharedU ? Unzval_br_ptr[i] : (blkUval ? blkUval + uValOff[i] : NULL));
             localUvalSendCounts[i] = uPanelVec[i].nzvalSize();
             localUidxSendCounts[i] = uPanelVec[i].indexSize();
         }
@@ -320,7 +333,7 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
             if (slu_warm_active() && sluEnvInt("SLU_OVERLAP_WARM", 0) &&
                 Pr*Pc == 1 && grid3d->zscp.Np == 1) {
                 auto *forest = sForests[myTreeIdxs[0]];
-                if (sluEnvInt("SLU_LVL", 0) && ldt <= 256 && forest && forest->nNodes &&
+                if (!leafPanels && sluEnvInt("SLU_LVL", 0) && ldt <= 256 && forest && forest->nNodes &&
                     !trf3Dpartition->myZeroTrIdxs[0] && !lPanelVec[forest->nodeList[0]].isEmpty())
                     sluWarmPrefix(*this, forest);
                 slu_warm_join(); // publish streams and handles before setLUstruct_GPU
@@ -486,6 +499,7 @@ int_t xLUstruct_t<Ftype>::packedU2skyline(LUStruct_type<Ftype> *LUstruct)
     int_t **Ufstnz_br_ptr = LUstruct->Llu->Ufstnz_br_ptr;
     Ftype **Unzval_br_ptr = LUstruct->Llu->Unzval_br_ptr;
 
+    if (sharedU) return 0;  /* the packed values are the skyline values */
     sluParFor(CEILING(nsupers, Pr), 512, sluParSetup(), [&](long i)
     {
         if (Ufstnz_br_ptr[i] != NULL && isNodeInMyGrid[i * Pr + myrow] == 1)

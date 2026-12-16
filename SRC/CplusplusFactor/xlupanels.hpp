@@ -29,6 +29,7 @@ at the top-level directory.
 #include "anc25d.hpp"
 #include "luAuxStructTemplated.hpp"
 #include "slu_threads.hpp"
+#include "slu_leaf_pipe.h"
 // class lpanelGPU_t;
 // class upanelGPU_t;
 #define GLOBAL_BLOCK_NOT_FOUND -1
@@ -374,6 +375,19 @@ public:
 #endif
 };
 
+// Storage built in parallel with distribution. The three flat buffers and
+// panel arrays transfer to xLUstruct_t, exactly like the ones its constructor builds.
+template <typename T>
+struct sluPrepared {
+    xlpanel_t<T> *l;
+    xupanel_t<T> *u;
+    int_t *lidx, *uidx;
+    T *uval;
+    std::vector<size_t> lo, uo, vo;
+    bool sharedU = false;
+    int_t leaves = 0;
+};
+
 // Defineing GPU data types
 // lapenGPU_t has exact same structure has lapanel_t but
 // the pointers are on GPU
@@ -389,6 +403,8 @@ struct xLUstruct_t
     gridinfo3d_t *grid3d;
     gridinfo_t *grid;
     int_t iam, Pc, Pr, myrow, mycol, ldt;
+    int distLeafWidth = 0;  /* completed distributed leaves, Schur updates pending */
+    int_t leafPanels = 0;  /* completed level-0 panels, Schur updates pending */
     int_t warmNodes = 0;  /* completed prefix of the single local forest */
     long cpuPanels = 0, gpuPanels = 0;  /* where the panels were factored */
     long cpuSchur = 0, gpuSchur = 0;    /* where the Schur updates ran */
@@ -400,6 +416,7 @@ struct xLUstruct_t
     Ftype *bigV; // size = THREAD_Size*ldt*ldt
     /* one block each for all L indices, U indices and packed U values */
     int_t *blkLidx = NULL, *blkUidx = NULL;
+    bool sharedU = false;  /* Llu owns U values through CPU solve */
     Ftype *blkUval = NULL;
     int *isNodeInMyGrid;
     threshPivValType<Ftype> thresh;
@@ -494,7 +511,7 @@ struct xLUstruct_t
     xLUstruct_t(int_t nsupers, int_t ldt_, trf3dpartitionType<Ftype> *trf3Dpartition,
                   LUStruct_type<Ftype> *LUstruct, gridinfo3d_t *grid3d,
                   SCT_t *SCT_, superlu_dist_options_t *options_, SuperLUStat_t *stat,
-                  threshPivValType<Ftype> thresh_, int *info_);
+                  threshPivValType<Ftype> thresh_, int *info_, sluPrepared<Ftype> *packed = nullptr, bool aliasU = false);
 
     ~xLUstruct_t()
     {
@@ -540,7 +557,7 @@ struct xLUstruct_t
                     #endif
                 }
                 if (uPanelVec[i].val){
-                    if (!blkUval) SUPERLU_FREE(uPanelVec[i].val);
+                    if (!sharedU && !blkUval) SUPERLU_FREE(uPanelVec[i].val);
                     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
                     if (superlu_acc_offload){
                         if (uPanelVec_GPU[i].val != uPanelVec[i].val) gpuErrchk(gpuFree(uPanelVec_GPU[i].val));

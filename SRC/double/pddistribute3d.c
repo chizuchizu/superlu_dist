@@ -13,6 +13,7 @@ at the top-level directory.
 
 
 #include "superlu_ddefs.h"
+#include "slu_leaf_pipe.h"
 #include "slu_parallel.h"
 #ifdef GPU_ACC
 #include "gpu_api_utils.h"
@@ -29,6 +30,7 @@ at the top-level directory.
    The L and U index and value arrays are the same as those of the usual path. */
 #include <stdlib.h>
 #include <limits.h>
+#include "slu_u_ranges.h"
 static int slu_env(const char *name) { const char *e = getenv(name); return e ? atoi(e) : 0; }
 typedef struct { int_t gb; int_t s; } fd_pair_t;
 static int fd_pair_cmp(const void *x, const void *y)
@@ -1587,7 +1589,7 @@ float
 slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	     dScalePermstruct_t *ScalePermstruct,
 	     Glu_freeable_t *Glu_freeable, dLUstruct_t *LUstruct,
-	     gridinfo3d_t *grid3d, int defer_solve)
+	     gridinfo3d_t *grid3d, int defer_solve, slu_leaf_pipe *pipe)
 /*
  * -- Distributed SuperLU routine (version 9.0) --
  * Lawrence Berkeley National Lab, Univ. of California Berkeley.
@@ -1754,6 +1756,10 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
     int tag;
 #ifdef SLU_MI300A
     int fd_fast = (options->Fact != SamePattern_SameRowPerm) && slu_env("SLU_FASTDIST");
+    int shared_u = 0;
+    if (pipe && fd_fast) {
+        shared_u = slu_env("SLU_SHARED_U");
+    }
     int fd_flat_done = 0;
     int_t fd_nublk = 0;       /* number of (in-grid) U blocks on this process */
 #endif
@@ -2013,6 +2019,21 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	   THIS ACCOUNTS FOR ONE-PASS PROCESSING OF G(U).
 	   ------------------------------------------------------------*/
 
+#ifdef SLU_MI300A
+        /* Until the U allocation loop, Urb_indptr is scratch. Count the
+           segments separately so a late fallback keeps the exact lengths. */
+        slu_u_plan ranges = {0};
+        if (shared_u && ldaspa < INT_MAX && slu_env("SLU_PAR_U")) {
+            slu_u_count(&ranges, nsupers, xsup, supno, xusub, usub, superGridMap,
+                        Urb_length, Urb_indptr, Urb_fstnz, Ucbs, ToSendD, ToRecv, ToSendR, grid);
+#if (PRNTlevel>=1)
+            if (ranges.rows)
+                for (lb = 0; lb < k; ++lb) nUblocks += Ucbs[lb];
+#endif
+        }
+        if (shared_u && !ranges.rows) memset(Urb_indptr, 0, k*sizeof(int_t));
+        if (!ranges.rows)
+#endif
 	/* Loop through each supernode column. */
 	for (jb = 0; jb < nsupers; ++jb) {
 	    pc = PCOL( jb, grid );
@@ -2036,7 +2057,10 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 			if  ( myrow == pr ) {
 			    ToSendD[lb] = YES;
 			    /* Count nonzeros in entire block row. */
-			    Urb_length[lb] += FstBlockC( gb+1 ) - irow;
+                            Urb_length[lb] += FstBlockC( gb+1 ) - irow;
+#ifdef SLU_MI300A
+                            if (shared_u) ++Urb_indptr[lb];
+#endif
 			    if (rb_marker[lb] <= jb) {/* First see the block */
 				rb_marker[lb] = jb + 1;
 				Urb_fstnz[lb] += nsupc;
@@ -2053,6 +2077,34 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	    } /* for j ... */
 	} /* for jb ... */
 
+#ifdef SLU_MI300A
+        const int request_leaves = pipe && grid->nprow * grid->npcol > 1 && slu_env("SLU_DIST_LEAVES") == 1;
+        if (!fd_fast || ldaspa >= INT_MAX) shared_u = 0;
+        // A block row is stored only on its owner process row. The final
+        // CEILING slot may be padding, so iterate actual global row IDs.
+        if (shared_u) {
+            for (ib = myrow; ib < nsupers; ib += grid->nprow)
+                if (Urb_indptr[LBi(ib, grid)] > INT_MAX / SuperSize(ib)) { shared_u = 0; break; }
+        }
+        if (!shared_u && ranges.rows) {
+            free(ranges.rows);
+            ranges.rows = NULL;  // retain unpadded counts if packed length overflowed
+        }
+        if (request_leaves) {
+            // No rank can enter the batched exchange alone if another
+            // rank fell back to ordinary distribution or skyline storage.
+            int all_shared = 0;
+            MPI_Allreduce(&shared_u, &all_shared, 1, MPI_INT, MPI_MIN, grid->comm);
+            pipe->dist_leaves = all_shared;
+        }
+        if (shared_u) {
+            for (ib = myrow; ib < nsupers; ib += grid->nprow) {
+                lb = LBi(ib, grid);
+                Urb_length[lb] = Urb_indptr[lb] * SuperSize(ib);
+            }
+            pipe->shared_u = 1;
+        }
+#endif
 	/* Set up the initial pointers for each block row in U. */
 	nrbu = CEILING( nsupers, grid->nprow );/* Number of local block rows */
 	for (lb = 0; lb < nrbu; ++lb) {
@@ -2215,6 +2267,11 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 		Uinv_bc_ptr[lk] = NULL;
 	    }
 
+            if (ranges.rows) {
+                slu_u_assemble(&ranges, nsupers, xsup, supno, xusub, usub, xa, asub, a,
+                               Ufstnz_br_ptr, Unzval_br_ptr, bmod, grid,
+                               bsendx_plist, &nbsendx, &nbrecvx);
+            } else {
 	    /* --- U, pass 1 (sequential, metadata only): same index[] as the
 	       default loop; record where each U block starts in Unzval. --- */
 	    if ( !(fd_ublk = intMalloc_dist(fd_nublk + 1)) )
@@ -2264,6 +2321,9 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 			    } else {
 				len = Urb_indptr[lb];
 			    }
+			    // A full segment is a valid skyline column and a packed
+			    // column at once. Missing columns still have zero length.
+			    if (shared_u) irow = FstBlockC(gb);
 			    index[len + j - fsupc] = irow;
 			    k = fsupc1 - irow;
 			    index[len-1] += k;
@@ -2312,11 +2372,12 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 				cur[l_] = fd_ublk[q_++];
 			    segJ[l_] = j_;
 			    s_ = cur[l_];
-			    kk_ = FstBlockC( g_+1 ) - r_;
+                            int_t origin_ = shared_u ? FstBlockC(g_) : r_;
+                            kk_ = FstBlockC( g_+1 ) - origin_;
 			    uv_ = Unzval_br_ptr[l_];
 			    for (ii_ = 0; ii_ < kk_; ++ii_) uv_[s_ + ii_] = 0.0;
 			    cur[l_] = s_ + kk_;
-			    base[l_] = s_ - r_;
+			    base[l_] = s_ - origin_;
 			    segF[l_] = r_;
 			}
 			for (i_ = xa[j_]; i_ < xa[j_+1]; ++i_) {
@@ -2332,6 +2393,7 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	    } /* omp parallel */
 	    SUPERLU_FREE(fd_ublk);
 	    SUPERLU_FREE(fd_ublkp);
+            }
 
 	    /* --- L, pass 1 (parallel): number of blocks and rows per block
 	       column, plus the forward-solve counts. --- */
@@ -2448,6 +2510,15 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 		}
 	    }
 
+            int_t ready = 0;
+            if (pipe && grid->nprow == 1 && grid->npcol == 1) {
+                slu_leaf_plan(pipe, LUstruct, nsupers, fd_len, fd_nrbl, Ufstnz_br_ptr, options);
+                ready = pipe->count;
+            } else if (pipe && pipe->dist_leaves) {
+                slu_dist_plan(pipe, LUstruct, grid, nsupers, fd_len,
+                              Lnzval_bc_ptr, Ufstnz_br_ptr, Unzval_br_ptr);
+                ready = pipe->count;
+            }
 	    /* --- L, pass 2 (parallel over block columns): index[] and values,
 	       blocks directly in the final (sorted) order. --- */
 #pragma omp parallel
@@ -2461,9 +2532,15 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 		bcnt = bgb + fd_maxnrbl; bind = bcnt + fd_maxnrbl; bval = bind + fd_maxnrbl;
 		for (l_ = 0; l_ < ldaspa; ++l_) rowmap[l_] = -1;
 		for (l_ = 0; l_ < nlbr; ++l_) slot[l_] = -1;
+                // The implicit barrier at the end of pass 0 publishes complete
+                // L columns. Only the master submits HIP. Other threads can
+                // start the disjoint columns immediately, without a second barrier.
+                for (int pass = ready ? 0 : 1; pass <= 1; ++pass) {
+                    int_t first = pass ? ready : 0, last = pass ? nsupers : ready;
 #pragma omp for schedule(dynamic, 4)
-		for (t_ = 0; t_ < nsupers; ++t_) {
-		    int_t jb_ = nsupers - 1 - t_, ljb_, fs_, ns_, i0_, i1_, i_, nb_, nrbl_, len_;
+		for (t_ = first; t_ < last; ++t_) {
+                    int_t jb_ = ready ? pipe->order[t_] : nsupers - 1 - t_;
+                    int_t ljb_, fs_, ns_, i0_, i1_, i_, nb_, nrbl_, len_;
 		    int_t s0_, rr_, nl_, nv_, jj_, *idx_, *lloc_;
 		    double *lus_;
 		    if ( PCOL( jb_, grid ) != mycol ) continue;
@@ -2539,6 +2616,11 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 			    if ( p_ >= 0 ) dst_[p_] = a[i_];
 			}
 		    }
+                    if (!pass && pipe->distributed)
+                        slu_dist_warm(pipe, t_, options->ReplaceTinyPivot == YES);
+                    if (pipe && pipe->prepared)
+                        slu_leaf_pack(pipe, t_, jb_, xsup, idx_, lus_,
+                                      Ufstnz_br_ptr[jb_], Unzval_br_ptr[jb_]);
 		    /* reset the thread-local maps */
 		    for (i_ = i0_; i_ < i1_; ++i_) {
 			int_t r_ = lsub[i_], g_ = BlockNum( r_ );
@@ -2547,8 +2629,22 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 		    }
 		    for (rr_ = 0; rr_ < nb_; ++rr_) slot[LBi( bgb[rr_], grid )] = -1;
 		} /* omp for */
+                if (!pass) {
+#pragma omp master
+                    {
+                        if (pipe->distributed)
+                            slu_dist_launch(pipe, options->ReplaceTinyPivot == YES);
+                        else
+                            slu_leaf_launch(pipe, options->ReplaceTinyPivot == YES);
+                    }
+                }
+                }
 		free(rowmap); free(slot); free(ord); free(bgb);
 	    } /* omp parallel */
+            if (ready) {
+                if (pipe->distributed) slu_dist_finish(pipe, grid);
+                else slu_leaf_finish(pipe);
+            }
 	    SUPERLU_FREE(fd_nrbl);
 
 	    /* what pdflatten_LDATA would store */
@@ -2980,7 +3076,8 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
         }
 #endif
 
-        if (!defer_solve) build_trs(options, n, LUstruct, grid, NULL);
+        if (!defer_solve) build_trs(options, n, LUstruct, grid,
+            pipe ? slu_grid_trs(n, LUstruct, grid) : NULL);
     }
 
 #if ( DEBUGlevel>=1 )
@@ -3002,5 +3099,5 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	     Glu_freeable_t *Glu_freeable, dLUstruct_t *LUstruct,
 	     gridinfo3d_t *grid3d)
 {
-    return slu_distribute_panels(options, n, A, ScalePermstruct, Glu_freeable, LUstruct, grid3d, 0);
+    return slu_distribute_panels(options, n, A, ScalePermstruct, Glu_freeable, LUstruct, grid3d, 0, NULL);
 }
