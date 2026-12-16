@@ -19,6 +19,25 @@ at the top-level directory.
 #endif
 //#include "pddistribute3d.h"
 
+#ifdef SLU_MI300A
+/* Faster first distribution in pddistribute3d (SLU_FASTDIST=1).
+   - no dense work array (ldaspa x maxsup doubles): values go straight from A into L and U;
+   - U: one cheap sequential pass builds the index and records where each block starts in
+     Unzval; then the values are filled in parallel over block columns;
+   - L: block columns are independent. They are counted in parallel, then written once, in
+     the final sorted order, into the flat arrays that pdflatten_LDATA would build.
+   The L and U index and value arrays are the same as those of the usual path. */
+#include <stdlib.h>
+#include <limits.h>
+static int slu_env(const char *name) { const char *e = getenv(name); return e ? atoi(e) : 0; }
+typedef struct { int_t gb; int_t s; } fd_pair_t;
+static int fd_pair_cmp(const void *x, const void *y)
+{
+    int_t a = ((const fd_pair_t *) x)->gb, b = ((const fd_pair_t *) y)->gb;
+    return (a > b) - (a < b);
+}
+#endif
+
 
 #if 0
 /*! \brief
@@ -1534,6 +1553,11 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
     int_t  lptr1_tmp, idx_i, idx_v,m, uu;
     int_t nub;
     int tag;
+#ifdef SLU_MI300A
+    int fd_fast = (options->Fact != SamePattern_SameRowPerm) && slu_env("SLU_FASTDIST");
+    int fd_flat_done = 0;
+    int_t fd_nublk = 0;       /* number of (in-grid) U blocks on this process */
+#endif
 
 
 #if ( PRNTlevel>=1 )
@@ -1801,6 +1825,9 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 		for (i = xusub[j]; i < xusub[j+1]; ++i) {
 		    irow = usub[i]; /* First nonzero of the segment. */
 		    gb = BlockNum( irow );
+#ifdef SLU_MI300A
+		    if ( gb >= jb ) fd_fast = 0; /* fast path assumes U blocks lie strictly above the diagonal */
+#endif
 		    kcol = PCOL( gb, grid );
 		    ljb = LBj( gb, grid );
 		    if ( mycol == kcol && mycol != pc ) ToSendR[ljb][pc] = YES;
@@ -1852,6 +1879,9 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 				index[1] = len;      /* Total length of nzval[] */
 				index[2] = len1;     /* Total length of index[] */
 				index[len1] = -1;    /* End marker */
+#ifdef SLU_MI300A
+				fd_nublk += Ucbs[lb];
+#endif
 			}else{
 				Ufstnz_br_ptr[lb] = NULL;
 				Unzval_br_ptr[lb] = NULL;
@@ -1871,6 +1901,9 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	t = SuperLU_timer_() - t;
 	if ( !iam) printf(".. Phase 2 - setup U strut time: %.2f\t\n", t);
 #endif
+#ifdef SLU_MI300A
+	if ( ldaspa >= INT_MAX ) fd_fast = 0; /* the fast path keeps 32-bit row maps */
+#endif
 
         mem_use -= 2.0*k * iword;
 
@@ -1885,6 +1918,9 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	    ABORT("Malloc fails for Lrb_indptr[].");
 	if ( !(Lrb_valptr = intMalloc_dist(k)) )
 	    ABORT("Malloc fails for Lrb_valptr[].");
+#ifdef SLU_MI300A
+	if ( fd_fast ) dense = NULL; else /* the fast path needs no SPA */
+#endif
 	if ( !(dense = doubleCalloc_dist(ldaspa * sp_ienv_dist(3,options))) )
 	    ABORT("Calloc fails for SPA dense[].");
 
@@ -1958,6 +1994,383 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	long int Lrowind_bc_cnt=0;
 	long int Lnzval_bc_cnt=0;
 	long int Lindval_loc_bc_cnt=0;
+#ifdef SLU_MI300A
+	if ( fd_fast ) {
+	    /* ------------------------------------------------------------
+	       Fast path. Produces the same L/U index and value arrays as
+	       the loop below, and the L arrays already flattened (as
+	       pdflatten_LDATA would leave them).
+	       ------------------------------------------------------------*/
+	    int_t nlbc = CEILING( nsupers, grid->npcol ); /* local block columns */
+	    int_t nlbr = CEILING( nsupers, grid->nprow ); /* local block rows */
+	    int_t *fd_ublk, *fd_ublkp, fd_q = 0;
+	    int_t *fd_nrbl, *fd_len, fd_maxnrbl = 1;
+	    int fd_nfs = 0, fd_nfr = 0;
+	    double fd_mem = 0.0, fd_memtrs = 0.0;
+
+	    for (lk = 0; lk < nlbc; ++lk) {
+		Lrowind_bc_ptr[lk] = NULL;
+		Lnzval_bc_ptr[lk] = NULL;
+		Lindval_loc_bc_ptr[lk] = NULL;
+		Linv_bc_ptr[lk] = NULL;
+		Uinv_bc_ptr[lk] = NULL;
+	    }
+
+	    /* --- U, pass 1 (sequential, metadata only): same index[] as the
+	       default loop; record where each U block starts in Unzval. --- */
+	    if ( !(fd_ublk = intMalloc_dist(fd_nublk + 1)) )
+		ABORT("Malloc fails for fd_ublk[].");
+	    if ( !(fd_ublkp = intMalloc_dist(nlbc + 1)) )
+		ABORT("Malloc fails for fd_ublkp[].");
+	    for (jb = 0; jb < nsupers; ++jb) {
+		pc = PCOL( jb, grid );
+		if ( mycol != pc ) continue;
+		fsupc = FstBlockC( jb );
+		nsupc = SuperSize( jb );
+		ljb = LBj( jb, grid );
+		jbrow = PROW( jb, grid );
+		fd_ublkp[ljb] = fd_q;
+		kseen = 0;
+		for (j = fsupc; j < FstBlockC( jb+1 ); ++j) {
+		    for (i = xusub[j]; i < xusub[j+1]; ++i) {
+			irow = usub[i];
+			gb = BlockNum( irow );
+			pr = PROW( gb, grid );
+			if ( pr != jbrow && myrow == jbrow &&
+			     bsendx_plist[ljb][pr] == SLU_EMPTY ) {
+			    bsendx_plist[ljb][pr] = YES;
+			    ++nbsendx;
+			}
+			if ( myrow != pr ) continue;
+			lb = LBi( gb, grid );
+			if ( superGridMap[gb] != NOT_IN_GRID ) {
+			    index = Ufstnz_br_ptr[lb];
+			    fsupc1 = FstBlockC( gb+1 );
+			    if ( rb_marker[lb] <= jb ) { /* first time see the block */
+				rb_marker[lb] = jb + 1;
+				Urb_indptr[lb] = Urb_fstnz[lb];
+				index[Urb_indptr[lb]] = jb; /* Descriptor */
+				Urb_indptr[lb] += UB_DESCRIPTOR;
+				Urb_fstnz[lb] = Urb_indptr[lb] + nsupc;
+				len = Urb_indptr[lb];
+				index[len-1] = 0;
+				for (k = 0; k < nsupc; ++k) index[len+k] = fsupc1;
+				if ( gb != jb ) ++bmod[lb];
+				if ( kseen == 0 && myrow != jbrow ) {
+				    ++nbrecvx;
+				    kseen = 1;
+				}
+				if ( fd_q >= fd_nublk ) ABORT("Fast distribution: U block count mismatch");
+				fd_ublk[fd_q++] = Urb_length[lb]; /* block start in Unzval */
+			    } else {
+				len = Urb_indptr[lb];
+			    }
+			    index[len + j - fsupc] = irow;
+			    k = fsupc1 - irow;
+			    index[len-1] += k;
+			    Urb_length[lb] += k;
+			} else {
+			    if ( rb_marker[lb] <= jb ) {
+				rb_marker[lb] = jb + 1;
+				Urb_indptr[lb] = Urb_fstnz[lb] + UB_DESCRIPTOR;
+				Urb_fstnz[lb] = Urb_indptr[lb] + nsupc;
+				if ( gb != jb ) ++bmod[lb];
+				if ( kseen == 0 && myrow != jbrow ) {
+				    ++nbrecvx;
+				    kseen = 1;
+				}
+			    }
+			}
+		    } /* for i */
+		} /* for j */
+	    } /* for jb */
+
+	    /* --- U, pass 2 (parallel over block columns): values. Segments are
+	       zeroed, then the entries of A are put in place. --- */
+#pragma omp parallel
+	    {
+		int_t *segJ = (int_t *) malloc(4 * (size_t) nlbr * sizeof(int_t));
+		int_t *cur, *base, *segF, t_, l_;
+		if ( !segJ ) ABORT("Fast distribution: malloc fails for segJ");
+		cur = segJ + nlbr; base = cur + nlbr; segF = base + nlbr;
+		for (l_ = 0; l_ < nlbr; ++l_) segJ[l_] = -1;
+#pragma omp for schedule(dynamic, 4)
+		for (t_ = 0; t_ < nsupers; ++t_) {
+		    int_t jb_ = nsupers - 1 - t_; /* big supernodes first */
+		    int_t fs_, ls_, q_, j_, i_;
+		    if ( PCOL( jb_, grid ) != mycol ) continue;
+		    fs_ = FstBlockC( jb_ );
+		    ls_ = FstBlockC( jb_+1 );
+		    q_ = fd_ublkp[LBj( jb_, grid )];
+		    for (j_ = fs_; j_ < ls_; ++j_) {
+			for (i_ = xusub[j_]; i_ < xusub[j_+1]; ++i_) {
+			    int_t r_ = usub[i_], g_ = BlockNum( r_ ), s_, kk_, ii_;
+			    double *uv_;
+			    if ( PROW( g_, grid ) != myrow || superGridMap[g_] == NOT_IN_GRID )
+				continue;
+			    l_ = LBi( g_, grid );
+			    if ( segJ[l_] < fs_ || segJ[l_] >= ls_ ) /* first time in this jb */
+				cur[l_] = fd_ublk[q_++];
+			    segJ[l_] = j_;
+			    s_ = cur[l_];
+			    kk_ = FstBlockC( g_+1 ) - r_;
+			    uv_ = Unzval_br_ptr[l_];
+			    for (ii_ = 0; ii_ < kk_; ++ii_) uv_[s_ + ii_] = 0.0;
+			    cur[l_] = s_ + kk_;
+			    base[l_] = s_ - r_;
+			    segF[l_] = r_;
+			}
+			for (i_ = xa[j_]; i_ < xa[j_+1]; ++i_) {
+			    int_t r_ = asub[i_], g_ = BlockNum( r_ );
+			    if ( g_ >= jb_ || PROW( g_, grid ) != myrow ) continue;
+			    l_ = LBi( g_, grid );
+			    if ( segJ[l_] == j_ && r_ >= segF[l_] )
+				Unzval_br_ptr[l_][base[l_] + r_] = a[i_];
+			}
+		    } /* for j_ */
+		} /* omp for */
+		free(segJ);
+	    } /* omp parallel */
+	    SUPERLU_FREE(fd_ublk);
+	    SUPERLU_FREE(fd_ublkp);
+
+	    /* --- L, pass 1 (parallel): number of blocks and rows per block
+	       column, plus the forward-solve counts. --- */
+	    if ( !(fd_nrbl = intCalloc_dist(2 * nlbc)) )
+		ABORT("Calloc fails for fd_nrbl[].");
+	    fd_len = fd_nrbl + nlbc;
+#pragma omp parallel reduction(+:fd_nfs,fd_nfr)
+	    {
+		int_t *mark = (int_t *) calloc((size_t) nlbr, sizeof(int_t));
+		int_t t_;
+		if ( !mark ) ABORT("Fast distribution: calloc fails for mark");
+#pragma omp for schedule(dynamic, 16)
+		for (t_ = 0; t_ < nsupers; ++t_) {
+		    int_t jb_ = nsupers - 1 - t_, ljb_, fs_, i_, nrbl_ = 0, len_ = 0;
+		    int jbrow_, kseen_ = 0;
+		    if ( PCOL( jb_, grid ) != mycol ) continue;
+		    ljb_ = LBj( jb_, grid );
+		    fs_ = FstBlockC( jb_ );
+		    jbrow_ = PROW( jb_, grid );
+		    for (i_ = xlsub[fs_]; i_ < xlsub[fs_+1]; ++i_) {
+			int_t r_ = lsub[i_], g_ = BlockNum( r_ ), l_;
+			int p_ = PROW( g_, grid );
+			if ( p_ != jbrow_ && myrow == jbrow_ &&
+			     fsendx_plist[ljb_][p_] == SLU_EMPTY ) {
+			    fsendx_plist[ljb_][p_] = YES;
+			    ++fd_nfs;
+			}
+			if ( myrow != p_ ) continue;
+			l_ = LBi( g_, grid );
+			if ( mark[l_] != jb_ + 1 ) { /* first time see this block */
+			    mark[l_] = jb_ + 1;
+			    ++nrbl_;
+			    if ( g_ != jb_ ) {
+#pragma omp atomic
+				++fmod[l_];
+			    }
+			    if ( kseen_ == 0 && myrow != jbrow_ ) {
+				++fd_nfr;
+				kseen_ = 1;
+			    }
+			}
+			++len_;
+		    }
+		    fd_nrbl[ljb_] = nrbl_;
+		    fd_len[ljb_] = len_;
+		} /* omp for */
+		free(mark);
+	    } /* omp parallel */
+	    nfsendx += fd_nfs;
+	    nfrecvx += fd_nfr;
+
+	    /* --- L, layout (sequential): offsets in the flattened arrays, in
+	       the same order as pdflatten_LDATA. --- */
+	    if ( !(Lnzval_bc_offset = (long int *) SUPERLU_MALLOC(nlbc * sizeof(long int))) )
+		ABORT("Malloc fails for Lnzval_bc_offset[].");
+	    if ( !(Lrowind_bc_offset = (long int *) SUPERLU_MALLOC(nlbc * sizeof(long int))) )
+		ABORT("Malloc fails for Lrowind_bc_offset[].");
+	    if ( !(Lindval_loc_bc_offset = (long int *) SUPERLU_MALLOC(nlbc * sizeof(long int))) )
+		ABORT("Malloc fails for Lindval_loc_bc_offset[].");
+	    if ( !(Linv_bc_offset = (long int *) SUPERLU_MALLOC(nlbc * sizeof(long int))) )
+		ABORT("Malloc fails for Linv_bc_offset[].");
+	    if ( !(Uinv_bc_offset = (long int *) SUPERLU_MALLOC(nlbc * sizeof(long int))) )
+		ABORT("Malloc fails for Uinv_bc_offset[].");
+	    Linv_bc_cnt = Uinv_bc_cnt = Lrowind_bc_cnt = Lnzval_bc_cnt = Lindval_loc_bc_cnt = 0;
+	    for (lk = 0; lk < nlbc; ++lk) {
+		Lnzval_bc_offset[lk] = Lrowind_bc_offset[lk] = Lindval_loc_bc_offset[lk] = -1;
+		Linv_bc_offset[lk] = Uinv_bc_offset[lk] = -1;
+		jb = mycol + lk * grid->npcol;
+		if ( jb >= nsupers ) continue;
+		nrbl = fd_nrbl[lk];
+		if ( nrbl == 0 ) continue;
+		len = fd_len[lk];
+		nsupc = SuperSize( jb );
+		len1 = len + BC_HEADER + nrbl * LB_DESCRIPTOR;
+		mybufmax[0] = SUPERLU_MAX( mybufmax[0], len1 );
+		mybufmax[1] = SUPERLU_MAX( mybufmax[1], len*nsupc );
+		mybufmax[4] = SUPERLU_MAX( mybufmax[4], len );
+#if ( PRNTlevel>=1 )
+		nLblocks += nrbl;
+#endif
+		if ( superGridMap[jb] == NOT_IN_GRID ) continue;
+		fd_maxnrbl = SUPERLU_MAX( fd_maxnrbl, nrbl );
+		Lrowind_bc_offset[lk] = Lrowind_bc_cnt;         Lrowind_bc_cnt += len1;
+		Lnzval_bc_offset[lk] = Lnzval_bc_cnt;           Lnzval_bc_cnt += len * nsupc;
+		Lindval_loc_bc_offset[lk] = Lindval_loc_bc_cnt; Lindval_loc_bc_cnt += nrbl * 3;
+		if ( myrow == PROW( jb, grid ) ) {
+		    Linv_bc_offset[lk] = Linv_bc_cnt; Linv_bc_cnt += nsupc * nsupc;
+		    Uinv_bc_offset[lk] = Uinv_bc_cnt; Uinv_bc_cnt += nsupc * nsupc;
+		}
+		fd_mem += (double) len*nsupc*dword + (double) len1*iword;
+		fd_memtrs += nrbl*3.0*iword + 2.0*nsupc*nsupc*dword;
+	    }
+	    mem_use += fd_mem;
+	    memTRS += fd_memtrs;
+	    /* same sizes (+1 safe guard) as pdflatten_LDATA */
+	    if ( !(Linv_bc_dat = (double *) SUPERLU_MALLOC((Linv_bc_cnt + 1) * sizeof(double))) )
+		ABORT("Malloc fails for Linv_bc_dat[].");
+	    if ( !(Uinv_bc_dat = (double *) SUPERLU_MALLOC((Uinv_bc_cnt + 1) * sizeof(double))) )
+		ABORT("Malloc fails for Uinv_bc_dat[].");
+	    if ( !(Lrowind_bc_dat = (int_t *) SUPERLU_MALLOC((Lrowind_bc_cnt + 1) * sizeof(int_t))) )
+		ABORT("Malloc fails for Lrowind_bc_dat[].");
+	    if ( !(Lindval_loc_bc_dat = (int_t *) SUPERLU_MALLOC((Lindval_loc_bc_cnt + 1) * sizeof(int_t))) )
+		ABORT("Malloc fails for Lindval_loc_bc_dat[].");
+	    if ( !(Lnzval_bc_dat = (double *) SUPERLU_MALLOC((Lnzval_bc_cnt + 1) * sizeof(double))) )
+		ABORT("Malloc fails for Lnzval_bc_dat[].");
+	    for (lk = 0; lk < nlbc; ++lk) {
+		if ( Lrowind_bc_offset[lk] < 0 ) continue;
+		Lrowind_bc_ptr[lk] = &Lrowind_bc_dat[Lrowind_bc_offset[lk]];
+		Lnzval_bc_ptr[lk] = &Lnzval_bc_dat[Lnzval_bc_offset[lk]];
+		Lindval_loc_bc_ptr[lk] = &Lindval_loc_bc_dat[Lindval_loc_bc_offset[lk]];
+		if ( Linv_bc_offset[lk] >= 0 ) {
+		    Linv_bc_ptr[lk] = &Linv_bc_dat[Linv_bc_offset[lk]];
+		    Uinv_bc_ptr[lk] = &Uinv_bc_dat[Uinv_bc_offset[lk]];
+		}
+	    }
+
+	    /* --- L, pass 2 (parallel over block columns): index[] and values,
+	       blocks directly in the final (sorted) order. --- */
+#pragma omp parallel
+	    {
+		int *rowmap = (int *) malloc((size_t) ldaspa * sizeof(int));
+		int_t *slot = (int_t *) malloc((size_t) nlbr * sizeof(int_t));
+		fd_pair_t *ord = (fd_pair_t *) malloc((size_t) fd_maxnrbl * sizeof(fd_pair_t));
+		int_t *bgb = (int_t *) malloc(4 * (size_t) fd_maxnrbl * sizeof(int_t));
+		int_t *bcnt, *bind, *bval, t_, l_;
+		if ( !rowmap || !slot || !ord || !bgb ) ABORT("Fast distribution: malloc fails in L pass 2");
+		bcnt = bgb + fd_maxnrbl; bind = bcnt + fd_maxnrbl; bval = bind + fd_maxnrbl;
+		for (l_ = 0; l_ < ldaspa; ++l_) rowmap[l_] = -1;
+		for (l_ = 0; l_ < nlbr; ++l_) slot[l_] = -1;
+#pragma omp for schedule(dynamic, 4)
+		for (t_ = 0; t_ < nsupers; ++t_) {
+		    int_t jb_ = nsupers - 1 - t_, ljb_, fs_, ns_, i0_, i1_, i_, nb_, nrbl_, len_;
+		    int_t s0_, rr_, nl_, nv_, jj_, *idx_, *lloc_;
+		    double *lus_;
+		    if ( PCOL( jb_, grid ) != mycol ) continue;
+		    ljb_ = LBj( jb_, grid );
+		    idx_ = Lrowind_bc_ptr[ljb_];
+		    if ( !idx_ ) continue;
+		    lus_ = Lnzval_bc_ptr[ljb_];
+		    lloc_ = Lindval_loc_bc_ptr[ljb_];
+		    nrbl_ = fd_nrbl[ljb_];
+		    len_ = fd_len[ljb_];
+		    fs_ = FstBlockC( jb_ );
+		    ns_ = SuperSize( jb_ );
+		    i0_ = xlsub[fs_];
+		    i1_ = xlsub[fs_+1];
+		    /* blocks in first-seen order, with their row counts */
+		    nb_ = 0;
+		    for (i_ = i0_; i_ < i1_; ++i_) {
+			int_t r_ = lsub[i_], g_ = BlockNum( r_ ), s_;
+			if ( PROW( g_, grid ) != myrow ) continue;
+			l_ = LBi( g_, grid );
+			s_ = slot[l_];
+			if ( s_ < 0 ) {
+			    if ( nb_ >= nrbl_ ) ABORT("Fast distribution: L block count mismatch");
+			    s_ = slot[l_] = nb_;
+			    bgb[nb_] = g_;
+			    bcnt[nb_] = 0;
+			    ++nb_;
+			}
+			++bcnt[s_];
+		    }
+		    if ( nb_ != nrbl_ ) ABORT("Fast distribution: L block count mismatch");
+		    /* the default path sorts blocks by local block number, keeping
+		       the first (diagonal) block in place on the diagonal process row */
+		    for (rr_ = 0; rr_ < nb_; ++rr_) { ord[rr_].gb = bgb[rr_]; ord[rr_].s = rr_; }
+		    s0_ = ( myrow == PROW( jb_, grid ) ) ? 1 : 0;
+		    if ( nb_ - s0_ > 1 )
+			qsort(ord + s0_, nb_ - s0_, sizeof(fd_pair_t), fd_pair_cmp);
+		    idx_[0] = nrbl_;
+		    idx_[1] = len_;
+		    nl_ = BC_HEADER;
+		    nv_ = 0;
+		    for (rr_ = 0; rr_ < nb_; ++rr_) {
+			int_t s_ = ord[rr_].s, g_ = ord[rr_].gb, c_ = bcnt[s_];
+			lloc_[rr_] = LBi( g_, grid );
+			lloc_[rr_ + nrbl_] = nl_;
+			lloc_[rr_ + 2*nrbl_] = nv_;
+			idx_[nl_] = g_;
+			idx_[nl_ + 1] = c_;
+			bind[s_] = nl_ + LB_DESCRIPTOR;
+			bval[s_] = nv_;
+			nl_ += LB_DESCRIPTOR + c_;
+			nv_ += c_;
+		    }
+		    /* row subscripts (lsub order inside each block) and row map */
+		    for (i_ = i0_; i_ < i1_; ++i_) {
+			int_t r_ = lsub[i_], g_ = BlockNum( r_ ), s_;
+			if ( PROW( g_, grid ) != myrow ) continue;
+			l_ = LBi( g_, grid );
+			s_ = slot[l_];
+			idx_[bind[s_]++] = r_;
+			rowmap[ilsum[l_] + r_ - FstBlockC( g_ )] = (int) bval[s_]++;
+		    }
+		    /* values: zeros, then the entries of A */
+		    memset(lus_, 0, (size_t) len_ * ns_ * sizeof(double));
+		    for (jj_ = 0; jj_ < ns_; ++jj_) {
+			int_t j_ = fs_ + jj_;
+			double *dst_ = lus_ + jj_ * len_;
+			for (i_ = xa[j_]; i_ < xa[j_+1]; ++i_) {
+			    int_t r_ = asub[i_], g_ = BlockNum( r_ );
+			    int p_;
+			    if ( g_ < jb_ || PROW( g_, grid ) != myrow ) continue;
+			    p_ = rowmap[ilsum[LBi( g_, grid )] + r_ - FstBlockC( g_ )];
+			    if ( p_ >= 0 ) dst_[p_] = a[i_];
+			}
+		    }
+		    /* reset the thread-local maps */
+		    for (i_ = i0_; i_ < i1_; ++i_) {
+			int_t r_ = lsub[i_], g_ = BlockNum( r_ );
+			if ( PROW( g_, grid ) != myrow ) continue;
+			rowmap[ilsum[LBi( g_, grid )] + r_ - FstBlockC( g_ )] = -1;
+		    }
+		    for (rr_ = 0; rr_ < nb_; ++rr_) slot[LBi( bgb[rr_], grid )] = -1;
+		} /* omp for */
+		free(rowmap); free(slot); free(ord); free(bgb);
+	    } /* omp parallel */
+	    SUPERLU_FREE(fd_nrbl);
+
+	    /* what pdflatten_LDATA would store */
+	    Llu->Lrowind_bc_dat = Lrowind_bc_dat;
+	    Llu->Lrowind_bc_offset = Lrowind_bc_offset;
+	    Llu->Lrowind_bc_cnt = Lrowind_bc_cnt;
+	    Llu->Lindval_loc_bc_dat = Lindval_loc_bc_dat;
+	    Llu->Lindval_loc_bc_offset = Lindval_loc_bc_offset;
+	    Llu->Lindval_loc_bc_cnt = Lindval_loc_bc_cnt;
+	    Llu->Lnzval_bc_dat = Lnzval_bc_dat;
+	    Llu->Lnzval_bc_offset = Lnzval_bc_offset;
+	    Llu->Lnzval_bc_cnt = Lnzval_bc_cnt;
+	    Llu->Linv_bc_dat = Linv_bc_dat;
+	    Llu->Linv_bc_offset = Linv_bc_offset;
+	    Llu->Linv_bc_cnt = Linv_bc_cnt;
+	    Llu->Uinv_bc_dat = Uinv_bc_dat;
+	    Llu->Uinv_bc_offset = Uinv_bc_offset;
+	    Llu->Uinv_bc_cnt = Uinv_bc_cnt;
+	    fd_flat_done = 1;
+	} else
+#endif
 	for (jb = 0; jb < nsupers; ++jb) { /* for each block column ... */
 	    pc = PCOL( jb, grid );
 	    if ( mycol == pc ) { /* Block column jb in my process column */
@@ -2442,6 +2855,9 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	SUPERLU_FREE(Lrb_number);
 	SUPERLU_FREE(Lrb_indptr);
 	SUPERLU_FREE(Lrb_valptr);
+#ifdef SLU_MI300A
+	if ( dense )
+#endif
 	SUPERLU_FREE(dense);
 
 	k = CEILING( nsupers, grid->nprow ); /* Number of local block rows */
@@ -2472,7 +2888,13 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 
     if ( options->Fact != SamePattern_SameRowPerm ) {
         // /* Flatten L metadata into one buffer. */
+#ifdef SLU_MI300A
+        if ( !fd_flat_done ) { /* the fast path has built L flattened already */
+#endif
         pdflatten_LDATA(options, n, LUstruct, grid);
+#ifdef SLU_MI300A
+        }
+#endif
 
         // /* Compute communication structure for trisolve. */
         if (get_new3dsolve()){
