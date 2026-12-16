@@ -67,6 +67,53 @@ int slu_atpa_take(int_t n, int_t nnz, int_t *colptr, int_t *rowind,
     return 1;
 }
 
+#if defined(SLU_MI300A) && defined(HAVE_METIS)
+/* Multithreaded nested dissection with mt-Metis (LaSalle & Karypis), optional at run time:
+     SLU_MTMETIS_LIB=<path of libmtmetis.so>   use it instead of METIS_NodeND
+     SLU_MTMETIS_THREADS, SLU_MTMETIS_SEED     default: omp_get_max_threads(), library default
+   Loaded with dlopen(RTLD_LOCAL) because mt-Metis carries its own copy of METIS, whose symbols
+   would clash with the METIS we link.  Needs 32-bit int_t (the library is built that way).
+   Returns 0 and sets iperm (iperm[old] = new), or -1 (caller uses METIS). */
+#include <dlfcn.h>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+static int slu_mtmetis(int_t n, const int_t *xadj, const int_t *adjncy, int_t *perm, int_t *iperm)
+{
+    enum { OPT_NTHREADS = 2, OPT_SEED = 3 };   /* mtmetis_option_t of mt-Metis 0.7.2 */
+    const char *lib = getenv("SLU_MTMETIS_LIB"), *e;
+    if (!lib || !*lib) return -1;
+    if (sizeof(int_t) != 4) { printf("mt-Metis: needs 32-bit int_t, using METIS\n"); return -1; }
+    void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { printf("mt-Metis: %s, using METIS\n", dlerror()); return -1; }
+    double *(*init)(void) = (double *(*)(void)) dlsym(h, "mtmetis_init_options");
+    int (*nd)(const int_t *, const int_t *, const int_t *, const int_t *, const double *,
+              int_t *, int_t *) =
+        (int (*)(const int_t *, const int_t *, const int_t *, const int_t *, const double *,
+                 int_t *, int_t *)) dlsym(h, "MTMETIS_NodeND");
+    if (!init || !nd) { printf("mt-Metis: symbols not found, using METIS\n"); return -1; }
+    int nt = 1;
+#ifdef _OPENMP
+    nt = omp_get_max_threads();
+#endif
+    if ((e = getenv("SLU_MTMETIS_THREADS"))) nt = atoi(e);
+    double *opt = init();
+    opt[OPT_NTHREADS] = nt;
+    if ((e = getenv("SLU_MTMETIS_SEED"))) opt[OPT_SEED] = atof(e);
+    int rv = nd(&n, xadj, adjncy, NULL, opt, perm, iperm);
+    free(opt);
+    if (rv != 1) { printf("mt-Metis: error %d, using METIS\n", rv); return -1; }
+    /* the result must be a permutation */
+    for (int_t i = 0; i < n; ++i) perm[i] = -1;
+    for (int_t i = 0; i < n; ++i) {
+        int_t k = iperm[i];
+        if (k < 0 || k >= n || perm[k] != -1) { printf("mt-Metis: not a permutation, using METIS\n"); return -1; }
+        perm[k] = i;
+    }
+    return 0;
+}
+#endif
+
 void
 get_metis_dist(
 	  int_t n,         /* dimension of matrix B */
@@ -131,7 +178,10 @@ get_metis_dist(
        perm, iperm);*/
 
     /* Latest version 4.x.x */
-    METIS_NodeND(&nm, b_colptr, b_rowind, NULL, NULL, perm, iperm);
+#ifdef SLU_MI300A
+    if (slu_mtmetis(n, b_colptr, b_rowind, perm, iperm) != 0)
+#endif
+        METIS_NodeND(&nm, b_colptr, b_rowind, NULL, NULL, perm, iperm);
 
     /*check_perm_dist("metis perm",  n, perm);*/
 #endif
