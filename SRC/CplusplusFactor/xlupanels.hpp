@@ -389,6 +389,7 @@ struct xLUstruct_t
     gridinfo3d_t *grid3d;
     gridinfo_t *grid;
     int_t iam, Pc, Pr, myrow, mycol, ldt;
+    int_t warmNodes = 0;  /* completed prefix of the single local forest */
     long cpuPanels = 0, gpuPanels = 0;  /* where the panels were factored */
     long cpuSchur = 0, gpuSchur = 0;    /* where the Schur updates ran */
     int_t *xsup;

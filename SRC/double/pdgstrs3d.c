@@ -341,8 +341,18 @@ d_acc_usolve_flops(int_t nsupers, int nrhs, gridinfo_t *grid,
     return ops;
 }
 
+/* extrema: first and last off-diagonal blocks per tree from slu_grid_trs(), or NULL */
+int slu_trs_with_extrema(superlu_dist_options_t *, int_t, dLUstruct_t *, int *,
+                         gridinfo_t *, const int_t *);
+
 int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t n, dLUstruct_t * LUstruct,
                            int* supernodeMask, gridinfo_t *grid)
+{
+    return slu_trs_with_extrema(options, n, LUstruct, supernodeMask, grid, NULL);
+}
+
+int slu_trs_with_extrema(superlu_dist_options_t *options, int_t n, dLUstruct_t * LUstruct,
+                           int* supernodeMask, gridinfo_t *grid, const int_t *extrema)
 {
     Glu_persist_t *Glu_persist = LUstruct->Glu_persist;
     int kr,kc,nlb,nub;
@@ -543,22 +553,31 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                 // printf("iam %5d jb %5d \n",iam, jb);
                 // fflush(stdout);
                 pc = PCOL( jb, grid );
-                count = rowcounts[lk];
-                if (direct && cscp->Np == 1) recvcounts[0] = count; else
-                MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, cscp->comm);
-                displs[0] = 0;
-                nbg=0;
-                for(int i=0; i<grid->nprow; ++i)
-                {
-                    nbg +=recvcounts[i];
-                }
-                if(nbg>0){
-                    for(int i=0; i<grid->nprow-1; ++i)
-                    {
-                        displs[i+1] = displs[i] + recvcounts[i];
+                if (extrema) {
+                    const int_t *ids = extrema + lk;
+                    nbg = 0;
+                    for (int peer = 0; peer < cscp->Np; ++peer) {
+                        int_t id = ids[2*kc*peer];
+                        if (id >= 0) tmpglo[nbg++] = id;
                     }
-                    if (direct && cscp->Np == 1) { if (count) memcpy(tmpglo, rowlists[lk], count * sizeof(int_t)); } else
-                    MPI_Allgatherv(rowlists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, cscp->comm);
+                } else {
+                    count = rowcounts[lk];
+                    if (direct && cscp->Np == 1) recvcounts[0] = count; else
+                    MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, cscp->comm);
+                    displs[0] = 0;
+                    nbg=0;
+                    for(int i=0; i<grid->nprow; ++i)
+                    {
+                        nbg +=recvcounts[i];
+                    }
+                    if(nbg>0){
+                        for(int i=0; i<grid->nprow-1; ++i)
+                        {
+                            displs[i+1] = displs[i] + recvcounts[i];
+                        }
+                        if (direct && cscp->Np == 1) { if (count) memcpy(tmpglo, rowlists[lk], count * sizeof(int_t)); } else
+                        MPI_Allgatherv(rowlists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, cscp->comm);
+                    }
                 }
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j]=3*nsupers;
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j+grid->nprow]=j;
@@ -660,22 +679,31 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
             if(supernodeMask[ib]>0){
                 pr = PROW( ib, grid );
 
-                count = colcounts[lk];
-                if (direct && rscp->Np == 1) recvcounts[0] = count; else
-                MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, rscp->comm);
-                displs[0] = 0;
-                nbg=0;
-                for(int i=0; i<grid->npcol; ++i)
-                {
-                    nbg +=recvcounts[i];
-                }
-                if(nbg>0){
-                    for(int i=0; i<grid->npcol-1; ++i)
-                    {
-                        displs[i+1] = displs[i] + recvcounts[i];
+                if (extrema) {
+                    const int_t *ids = extrema + 2*kc*grid->nprow + lk;
+                    nbg = 0;
+                    for (int peer = 0; peer < rscp->Np; ++peer) {
+                        int_t id = ids[2*kr*peer];
+                        if (id >= 0) tmpglo[nbg++] = id;
                     }
-                    if (direct && rscp->Np == 1) { if (count) memcpy(tmpglo, collists[lk], count * sizeof(int_t)); } else
-                    MPI_Allgatherv(collists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, rscp->comm);
+                } else {
+                    count = colcounts[lk];
+                    if (direct && rscp->Np == 1) recvcounts[0] = count; else
+                    MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, rscp->comm);
+                    displs[0] = 0;
+                    nbg=0;
+                    for(int i=0; i<grid->npcol; ++i)
+                    {
+                        nbg +=recvcounts[i];
+                    }
+                    if(nbg>0){
+                        for(int i=0; i<grid->npcol-1; ++i)
+                        {
+                            displs[i+1] = displs[i] + recvcounts[i];
+                        }
+                        if (direct && rscp->Np == 1) { if (count) memcpy(tmpglo, collists[lk], count * sizeof(int_t)); } else
+                        MPI_Allgatherv(collists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, rscp->comm);
+                    }
                 }
                 for (int_t j=0;j<grid->npcol;++j)ActiveFlag[j]=-3*nsupers;
                 for (int_t j=0;j<grid->npcol;++j)ActiveFlag[j+grid->npcol]=j;
@@ -874,22 +902,31 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
 		if(jb<nsupers){
             if(supernodeMask[jb]>0){
                 pc = PCOL( jb, grid );
-                count = rowcounts[lk];
-                if (direct && cscp->Np == 1) recvcounts[0] = count; else
-                MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, cscp->comm);
-                displs[0] = 0;
-                nbg=0;
-                for(int i=0; i<grid->nprow; ++i)
-                {
-                    nbg +=recvcounts[i];
-                }
-                if(nbg>0){
-                    for(int i=0; i<grid->nprow-1; ++i)
-                    {
-                        displs[i+1] = displs[i] + recvcounts[i];
+                if (extrema) {
+                    const int_t *ids = extrema + kc+lk;
+                    nbg = 0;
+                    for (int peer = 0; peer < cscp->Np; ++peer) {
+                        int_t id = ids[2*kc*peer];
+                        if (id >= 0) tmpglo[nbg++] = id;
                     }
-                    if (direct && cscp->Np == 1) { if (count) memcpy(tmpglo, rowlists[lk], count * sizeof(int_t)); } else
-                    MPI_Allgatherv(rowlists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, cscp->comm);
+                } else {
+                    count = rowcounts[lk];
+                    if (direct && cscp->Np == 1) recvcounts[0] = count; else
+                    MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, cscp->comm);
+                    displs[0] = 0;
+                    nbg=0;
+                    for(int i=0; i<grid->nprow; ++i)
+                    {
+                        nbg +=recvcounts[i];
+                    }
+                    if(nbg>0){
+                        for(int i=0; i<grid->nprow-1; ++i)
+                        {
+                            displs[i+1] = displs[i] + recvcounts[i];
+                        }
+                        if (direct && cscp->Np == 1) { if (count) memcpy(tmpglo, rowlists[lk], count * sizeof(int_t)); } else
+                        MPI_Allgatherv(rowlists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, cscp->comm);
+                    }
                 }
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j]=-3*nsupers;
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j+grid->nprow]=j;
@@ -988,22 +1025,31 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
             if(supernodeMask[ib]>0){
                 pr = PROW( ib, grid );
 
-                count = colcounts[lk];
-                if (direct && rscp->Np == 1) recvcounts[0] = count; else
-                MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, rscp->comm);
-                displs[0] = 0;
-                nbg=0;
-                for(int i=0; i<grid->npcol; ++i)
-                {
-                    nbg +=recvcounts[i];
-                }
-                if(nbg>0){
-                    for(int i=0; i<grid->npcol-1; ++i)
-                    {
-                        displs[i+1] = displs[i] + recvcounts[i];
+                if (extrema) {
+                    const int_t *ids = extrema + 2*kc*grid->nprow + kr+lk;
+                    nbg = 0;
+                    for (int peer = 0; peer < rscp->Np; ++peer) {
+                        int_t id = ids[2*kr*peer];
+                        if (id >= 0) tmpglo[nbg++] = id;
                     }
-                    if (direct && rscp->Np == 1) { if (count) memcpy(tmpglo, collists[lk], count * sizeof(int_t)); } else
-                    MPI_Allgatherv(collists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, rscp->comm);
+                } else {
+                    count = colcounts[lk];
+                    if (direct && rscp->Np == 1) recvcounts[0] = count; else
+                    MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, rscp->comm);
+                    displs[0] = 0;
+                    nbg=0;
+                    for(int i=0; i<grid->npcol; ++i)
+                    {
+                        nbg +=recvcounts[i];
+                    }
+                    if(nbg>0){
+                        for(int i=0; i<grid->npcol-1; ++i)
+                        {
+                            displs[i+1] = displs[i] + recvcounts[i];
+                        }
+                        if (direct && rscp->Np == 1) { if (count) memcpy(tmpglo, collists[lk], count * sizeof(int_t)); } else
+                        MPI_Allgatherv(collists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, rscp->comm);
+                    }
                 }
                 for (int_t j=0;j<grid->npcol;++j)ActiveFlag[j]=3*nsupers;
                 for (int_t j=0;j<grid->npcol;++j)ActiveFlag[j+grid->npcol]=j;

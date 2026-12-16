@@ -1373,11 +1373,221 @@ float pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 #endif
 
 
+/* The numerical factorizer only consumes the row-oriented U and column-
+   oriented L panels. U column links and solve trees can be built independently
+   once those panels are final. Share the exact indexing code with normal DIST. */
+static float build_ucb(dLUstruct_t *LUstruct, int_t nsupers, gridinfo_t *grid, int worker)
+{
+    dLocalLU_t *Llu = LUstruct->Llu;
+    int_t *xsup = LUstruct->Glu_persist->xsup;
+    int_t **Ufstnz_br_ptr = Llu->Ufstnz_br_ptr, *Unnz = Llu->Unnz;
+    int_t *Urbs, *Urbs1, **Ucb_valptr, *usub1;
+    Ucb_indptr_t **Ucb_indptr;
+    int_t nub, nlb, lk, i, j, lb, k, ljb, knsupc, ub, ik, gik, iklrow, jj, fnz;
+    int_t iword = sizeof(int_t);
+    int mycol = MYCOL(grid->iam, grid), myrow = MYROW(grid->iam, grid);
+    float mem_use = 0;
+	/* Set up additional pointers for the index and value arrays of U.
+	   nub is the number of local block columns. */
+	nub = CEILING( nsupers, grid->npcol); /* Number of local block columns. */
+	if ( !(Urbs = (int_t *) intCalloc_dist(2*nub)) )
+		ABORT("Malloc fails for Urbs[]"); /* Record number of nonzero
+							 blocks in a block column. */
+	Urbs1 = Urbs + nub;
+	if ( !(Ucb_indptr = SUPERLU_MALLOC(nub * sizeof(Ucb_indptr_t *))) )
+		ABORT("Malloc fails for Ucb_indptr[]");
+	if ( !(Ucb_valptr = SUPERLU_MALLOC(nub * sizeof(int_t *))) )
+		ABORT("Malloc fails for Ucb_valptr[]");
+
+	mem_use += nub * sizeof(Ucb_indptr_t *) + nub * sizeof(int_t *) + (2*nub)*iword;
+
+
+	nlb = CEILING( nsupers, grid->nprow ); /* Number of local block rows. */
+
+	/* Count number of row blocks in a block column.
+	   One pass of the skeleton graph of U. */
+	for (lk = 0; lk < nlb; ++lk) {
+		usub1 = Ufstnz_br_ptr[lk];
+		// YL: no need to supernode mask here ????
+		if ( usub1 ) { /* Not an empty block row. */
+			/* usub1[0] -- number of column blocks in this block row. */
+			i = BR_HEADER; /* Pointer in index array. */
+			for (lb = 0; lb < usub1[0]; ++lb) { /* For all column blocks. */
+				k = usub1[i];            /* Global block number */
+				++Urbs[LBj(k,grid)];
+				i += UB_DESCRIPTOR + SuperSize( k );
+			}
+		}
+	}
+
+	/* Set up the vertical linked lists for the row blocks.
+	   One pass of the skeleton graph of U. */
+	for (lb = 0; lb < nub; ++lb) {
+		// YL: no need to add supernode mask here ????
+		if ( Urbs[lb] ) { /* Not an empty block column. */
+			if ( !(Ucb_indptr[lb]
+						= SUPERLU_MALLOC(Urbs[lb] * sizeof(Ucb_indptr_t))) )
+				ABORT("Malloc fails for Ucb_indptr[lb][]");
+			if ( !(Ucb_valptr[lb] = (int_t *) intMalloc_dist(Urbs[lb])) )
+				ABORT("Malloc fails for Ucb_valptr[lb][]");
+			mem_use += Urbs[lb] * sizeof(Ucb_indptr_t) + (Urbs[lb])*iword;
+		}else{
+			Ucb_valptr[lb]=NULL;
+			Ucb_indptr[lb]=NULL;
+		}
+	}
+	for (lk = 0; lk < nlb; ++lk) { /* For each block row. */
+		usub1 = Ufstnz_br_ptr[lk];
+		// printf("ID %5d lk %5d usub1 %10d\n",superGridMap[0],lk, usub1);
+		// YL: no need to add supernode mask here ????
+		if ( usub1 ) { /* Not an empty block row. */
+			i = BR_HEADER; /* Pointer in index array. */
+			j = 0;         /* Pointer in nzval array. */
+
+			for (lb = 0; lb < usub1[0]; ++lb) { /* For all column blocks. */
+				k = usub1[i];          /* Global block number, column-wise. */
+				ljb = LBj( k, grid ); /* Local block number, column-wise. */
+				Ucb_indptr[ljb][Urbs1[ljb]].lbnum = lk;
+
+				Ucb_indptr[ljb][Urbs1[ljb]].indpos = i;
+				Ucb_valptr[ljb][Urbs1[ljb]] = j;
+
+				++Urbs1[ljb];
+				j += usub1[i+1];
+				i += UB_DESCRIPTOR + SuperSize( k );
+			}
+		}
+	}
+
+
+/* Count the nnzs per block column */
+	if (!worker && slu_threads_on("UCB")) {   /* independent per block column */
+#pragma omp parallel for schedule(dynamic, 256)
+	    for (int_t lb2 = 0; lb2 < nub; ++lb2) {
+		int_t k2 = lb2 * grid->npcol + mycol, kn2 = k2 < nsupers ? SuperSize( k2 ) : 0, c2 = 0;
+		for (int_t ub2 = 0; ub2 < Urbs[lb2]; ++ub2) {
+		    int_t ik2 = Ucb_indptr[lb2][ub2].lbnum, i2 = Ucb_indptr[lb2][ub2].indpos + UB_DESCRIPTOR;
+		    int_t gik2 = ik2 * grid->nprow + myrow, ikl2 = FstBlockC( gik2+1 );
+		    for (int_t jj2 = 0; jj2 < kn2; ++jj2) {
+			int_t fnz2 = Ufstnz_br_ptr[ik2][i2 + jj2];
+			if ( fnz2 < ikl2 ) c2 += ikl2 - fnz2;
+		    }
+		}
+		Unnz[lb2] = c2;
+	    }
+	} else
+	for (lb = 0; lb < nub; ++lb) {
+		Unnz[lb] = 0;
+		k = lb * grid->npcol + mycol;/* Global block number, column-wise. */
+		knsupc = k < nsupers ? SuperSize( k ) : 0;
+		// printf("ID %5d lb %5d Urbs[lb] %10d\n",superGridMap[0],lb, Urbs[lb+nub]);
+		for (ub = 0; ub < Urbs[lb]; ++ub) {
+			ik = Ucb_indptr[lb][ub].lbnum; /* Local block number, row-wise. */
+			i = Ucb_indptr[lb][ub].indpos; /* Start of the block in usub[]. */
+			i += UB_DESCRIPTOR;
+			gik = ik * grid->nprow + myrow;/* Global block number, row-wise. */
+			iklrow = FstBlockC( gik+1 );
+			for (jj = 0; jj < knsupc; ++jj) {
+				fnz = Ufstnz_br_ptr[ik][i + jj];
+				if ( fnz < iklrow ) {
+					Unnz[lb] +=iklrow-fnz;
+				}
+			} /* for jj ... */
+		}
+	}
+	Llu->Urbs = Urbs;
+	Llu->Ucb_indptr = Ucb_indptr;
+	Llu->Ucb_valptr = Ucb_valptr;
+
+    return mem_use;
+}
+
+extern int slu_trs_with_extrema(superlu_dist_options_t *, int_t, dLUstruct_t *,
+                                int *, gridinfo_t *, const int_t *);
+
+// For each local block column the two broadcast trees need only the
+// smallest L row and largest U row per process row. The reduction trees
+// need the largest L column and smallest U column per process column.
+// Collect these before starting the worker, so factorization is the only
+// thread exchanging messages. -1 represents an empty list.
+int_t *slu_grid_trs(int_t n, dLUstruct_t *lu, gridinfo_t *grid)
+{
+#ifndef SLU_MI300A
+    return NULL;
+#else
+    if (!slu_env("SLU_GRID_TRS") || grid->nprow * grid->npcol == 1) return NULL;
+    int_t ns = lu->Glu_persist->supno[n-1]+1, *xsup = lu->Glu_persist->xsup;
+    int_t kc = CEILING(ns, grid->npcol), kr = CEILING(ns, grid->nprow);
+    if (ns < grid->nprow || ns < grid->npcol) return NULL;
+    size_t nc = 2*(size_t)kc*grid->nprow, nr = 2*(size_t)kr*grid->npcol;
+    if (nc+nr > (256u<<20)/sizeof(int_t)) return NULL;
+    int_t *all = malloc((nc+nr)*sizeof(*all));
+    int ok = all != NULL;
+    MPI_Allreduce(MPI_IN_PLACE, &ok, 1, MPI_INT, MPI_MIN, grid->comm);
+    if (!ok) { free(all); return NULL; }
+    int myrow = MYROW(grid->iam,grid), mycol = MYCOL(grid->iam,grid);
+    int_t *col = all + myrow*2*kc, *row = all + nc + mycol*2*kr;
+    for (int_t j = 0; j < 2*kc; ++j) col[j] = -1;
+    for (int_t i = 0; i < 2*kr; ++i) row[i] = -1;
+    int *mask = get_new3dsolve() ? lu->trf3Dpart->supernodeMask : NULL;
+    dLocalLU_t *local = lu->Llu;
+    for (int_t j = mycol; j < ns; j += grid->npcol) {
+        int_t lj = LBj(j,grid), *l = local->Lrowind_bc_ptr[lj];
+        if (!l || (mask && mask[j] <= 0)) continue;
+        int_t *loc = local->Lindval_loc_bc_ptr[lj];
+        for (int_t b = 0; b < l[0]; ++b) {
+            int_t i = l[loc[l[0]+b]];
+            if (mask && mask[i] <= 0) continue;
+            if (col[lj] < 0 || i < col[lj]) col[lj] = i;
+            row[LBi(i,grid)] = j;  // j increases
+        }
+    }
+    for (int_t i = myrow; i < ns; i += grid->nprow) {
+        int_t li = LBi(i,grid), *u = local->Ufstnz_br_ptr[li];
+        if (!u || (mask && mask[i] <= 0)) continue;
+        for (int_t b = 0, p = BR_HEADER; b < u[0]; ++b) {
+            int_t j = u[p];
+            p += UB_DESCRIPTOR + SuperSize(j);
+            if (mask && mask[j] <= 0) continue;
+            col[kc+LBj(j,grid)] = i;  // i increases
+            if (row[kr+li] < 0 || j < row[kr+li]) row[kr+li] = j;
+        }
+    }
+    if (grid->nprow > 1)
+        MPI_Allgather(MPI_IN_PLACE, 0, mpi_int_t, all, 2*kc, mpi_int_t, grid->cscp.comm);
+    if (grid->npcol > 1)
+        MPI_Allgather(MPI_IN_PLACE, 0, mpi_int_t, all+nc, 2*kr, mpi_int_t, grid->rscp.comm);
+    return all;
+#endif
+}
+
+static void build_trs(superlu_dist_options_t *options, int_t n, dLUstruct_t *LUstruct, gridinfo_t *grid, int_t *extrema)
+{
+    dtrf3Dpartition_t *trf3Dpart = LUstruct->trf3Dpart;
+    int_t nsupers = LUstruct->Glu_persist->supno[n-1]+1;
+    if (get_new3dsolve()) {
+        slu_trs_with_extrema(options, n, LUstruct, trf3Dpart->supernodeMask, grid, extrema);
+    } else {
+        int *mask = int32Malloc_dist(nsupers);
+        for (int_t ii = 0; ii < nsupers; ++ii) mask[ii] = 1;
+        slu_trs_with_extrema(options, n, LUstruct, mask, grid, extrema);
+        SUPERLU_FREE(mask);
+    }
+    free(extrema);
+}
+
+float slu_finish_dist(superlu_dist_options_t *options, int_t n, dLUstruct_t *LUstruct, gridinfo_t *grid, int_t *extrema)
+{
+    float mem = build_ucb(LUstruct, LUstruct->Glu_persist->supno[n-1]+1, grid, 1);
+    build_trs(options, n, LUstruct, grid, extrema);
+    return mem;
+}
+
 float
-pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
+slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	     dScalePermstruct_t *ScalePermstruct,
 	     Glu_freeable_t *Glu_freeable, dLUstruct_t *LUstruct,
-	     gridinfo3d_t *grid3d)
+	     gridinfo3d_t *grid3d, int defer_solve)
 /*
  * -- Distributed SuperLU routine (version 9.0) --
  * Lawrence Berkeley National Lab, Univ. of California Berkeley.
@@ -1484,18 +1694,7 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	C_Tree  *URtree_ptr;		  /* size ceil(NSUPERS/Pr)                */
 	int msgsize;
 
-    int_t  *Urbs,*Urbs1; /* Number of row blocks in each block column of U. */
-    Ucb_indptr_t **Ucb_indptr;/* Vertical linked list pointing to Uindex[] */
-    Ucb_indptr_t *Ucb_inddat;
-    long int *Ucb_indoffset;
-    long int Ucb_indcnt=0;
-
-	int_t  **Ucb_valptr;      /* Vertical linked list pointing to Unzval[] */
-    int_t  *Ucb_valdat;
-    long int *Ucb_valoffset;
-    long int Ucb_valcnt=0;
-
-	/*-- Counts to be used in factorization. --*/
+    /*-- Counts to be used in factorization. --*/
     int  *ToRecv, *ToSendD, **ToSendR;
 
     /*-- Counts to be used in lower triangular solve. --*/
@@ -2704,119 +2903,6 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 
 	/////////////////////////////////////////////////////////////////
 
-	/* Set up additional pointers for the index and value arrays of U.
-	   nub is the number of local block columns. */
-	nub = CEILING( nsupers, grid->npcol); /* Number of local block columns. */
-	if ( !(Urbs = (int_t *) intCalloc_dist(2*nub)) )
-		ABORT("Malloc fails for Urbs[]"); /* Record number of nonzero
-							 blocks in a block column. */
-	Urbs1 = Urbs + nub;
-	if ( !(Ucb_indptr = SUPERLU_MALLOC(nub * sizeof(Ucb_indptr_t *))) )
-		ABORT("Malloc fails for Ucb_indptr[]");
-	if ( !(Ucb_valptr = SUPERLU_MALLOC(nub * sizeof(int_t *))) )
-		ABORT("Malloc fails for Ucb_valptr[]");
-
-	mem_use += nub * sizeof(Ucb_indptr_t *) + nub * sizeof(int_t *) + (2*nub)*iword;
-
-
-	nlb = CEILING( nsupers, grid->nprow ); /* Number of local block rows. */
-
-	/* Count number of row blocks in a block column.
-	   One pass of the skeleton graph of U. */
-	for (lk = 0; lk < nlb; ++lk) {
-		usub1 = Ufstnz_br_ptr[lk];
-		// YL: no need to supernode mask here ????
-		if ( usub1 ) { /* Not an empty block row. */
-			/* usub1[0] -- number of column blocks in this block row. */
-			i = BR_HEADER; /* Pointer in index array. */
-			for (lb = 0; lb < usub1[0]; ++lb) { /* For all column blocks. */
-				k = usub1[i];            /* Global block number */
-				++Urbs[LBj(k,grid)];
-				i += UB_DESCRIPTOR + SuperSize( k );
-			}
-		}
-	}
-
-	/* Set up the vertical linked lists for the row blocks.
-	   One pass of the skeleton graph of U. */
-	for (lb = 0; lb < nub; ++lb) {
-		// YL: no need to add supernode mask here ????
-		if ( Urbs[lb] ) { /* Not an empty block column. */
-			if ( !(Ucb_indptr[lb]
-						= SUPERLU_MALLOC(Urbs[lb] * sizeof(Ucb_indptr_t))) )
-				ABORT("Malloc fails for Ucb_indptr[lb][]");
-			if ( !(Ucb_valptr[lb] = (int_t *) intMalloc_dist(Urbs[lb])) )
-				ABORT("Malloc fails for Ucb_valptr[lb][]");
-			mem_use += Urbs[lb] * sizeof(Ucb_indptr_t) + (Urbs[lb])*iword;
-		}else{
-			Ucb_valptr[lb]=NULL;
-			Ucb_indptr[lb]=NULL;
-		}
-	}
-	for (lk = 0; lk < nlb; ++lk) { /* For each block row. */
-		usub1 = Ufstnz_br_ptr[lk];
-		// printf("ID %5d lk %5d usub1 %10d\n",superGridMap[0],lk, usub1);
-		// YL: no need to add supernode mask here ????
-		if ( usub1 ) { /* Not an empty block row. */
-			i = BR_HEADER; /* Pointer in index array. */
-			j = 0;         /* Pointer in nzval array. */
-
-			for (lb = 0; lb < usub1[0]; ++lb) { /* For all column blocks. */
-				k = usub1[i];          /* Global block number, column-wise. */
-				ljb = LBj( k, grid ); /* Local block number, column-wise. */
-				Ucb_indptr[ljb][Urbs1[ljb]].lbnum = lk;
-
-				Ucb_indptr[ljb][Urbs1[ljb]].indpos = i;
-				Ucb_valptr[ljb][Urbs1[ljb]] = j;
-
-				++Urbs1[ljb];
-				j += usub1[i+1];
-				i += UB_DESCRIPTOR + SuperSize( k );
-			}
-		}
-	}
-
-
-/* Count the nnzs per block column */
-	if (slu_threads_on("UCB")) {   /* independent per block column */
-#pragma omp parallel for schedule(dynamic, 256)
-	    for (int_t lb2 = 0; lb2 < nub; ++lb2) {
-		int_t k2 = lb2 * grid->npcol + mycol, kn2 = k2 < nsupers ? SuperSize( k2 ) : 0, c2 = 0;
-		for (int_t ub2 = 0; ub2 < Urbs[lb2]; ++ub2) {
-		    int_t ik2 = Ucb_indptr[lb2][ub2].lbnum, i2 = Ucb_indptr[lb2][ub2].indpos + UB_DESCRIPTOR;
-		    int_t gik2 = ik2 * grid->nprow + myrow, ikl2 = FstBlockC( gik2+1 );
-		    for (int_t jj2 = 0; jj2 < kn2; ++jj2) {
-			int_t fnz2 = Ufstnz_br_ptr[ik2][i2 + jj2];
-			if ( fnz2 < ikl2 ) c2 += ikl2 - fnz2;
-		    }
-		}
-		Unnz[lb2] = c2;
-	    }
-	} else
-	for (lb = 0; lb < nub; ++lb) {
-		Unnz[lb] = 0;
-		k = lb * grid->npcol + mycol;/* Global block number, column-wise. */
-		knsupc = k < nsupers ? SuperSize( k ) : 0;
-		// printf("ID %5d lb %5d Urbs[lb] %10d\n",superGridMap[0],lb, Urbs[lb+nub]);
-		for (ub = 0; ub < Urbs[lb]; ++ub) {
-			ik = Ucb_indptr[lb][ub].lbnum; /* Local block number, row-wise. */
-			i = Ucb_indptr[lb][ub].indpos; /* Start of the block in usub[]. */
-			i += UB_DESCRIPTOR;
-			gik = ik * grid->nprow + myrow;/* Global block number, row-wise. */
-			iklrow = FstBlockC( gik+1 );
-			for (jj = 0; jj < knsupc; ++jj) {
-				fnz = Ufstnz_br_ptr[ik][i + jj];
-				if ( fnz < iklrow ) {
-					Unnz[lb] +=iklrow-fnz;
-				}
-			} /* for jj ... */
-		}
-	}
-
-	// for (int lb = 0; lb < nub; ++lb) {
-	// 	printf("ID %5d lb %5d, superGridMap[lb] %5d, Unnz[lb] %5d\n",superGridMap[0],lb, superGridMap[lb], Unnz[lb]);
-	// }
-
 	Llu->Lrowind_bc_ptr = Lrowind_bc_ptr;
 	Llu->Lindval_loc_bc_ptr = Lindval_loc_bc_ptr;
 	Llu->Lnzval_bc_ptr = Lnzval_bc_ptr;
@@ -2838,9 +2924,7 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	Llu->ldalsum = ldaspa;
 	Llu->Linv_bc_ptr = Linv_bc_ptr;
 	Llu->Uinv_bc_ptr = Uinv_bc_ptr;
-	Llu->Urbs = Urbs;
-	Llu->Ucb_indptr = Ucb_indptr;
-	Llu->Ucb_valptr = Ucb_valptr;
+        if (!defer_solve) mem_use += build_ucb(LUstruct, nsupers, grid, 0);
 
 #if ( PRNTlevel>=1 )
 	if ( !iam ) printf(".. # L blocks " IFMT "\t# U blocks " IFMT "\n",
@@ -2896,18 +2980,7 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
         }
 #endif
 
-        // /* Compute communication structure for trisolve. */
-        if (get_new3dsolve()){
-            dtrs_compute_communication_structure(options, n, LUstruct,
-                        trf3Dpart->supernodeMask, grid);
-        }else{
-            int* supernodeMask = int32Malloc_dist(nsupers);
-            for(int ii=0; ii<nsupers; ii++)
-                supernodeMask[ii]=1;
-            dtrs_compute_communication_structure(options, n, LUstruct,
-                        supernodeMask, grid);
-            SUPERLU_FREE(supernodeMask);
-        }
+        if (!defer_solve) build_trs(options, n, LUstruct, grid, NULL);
     }
 
 #if ( DEBUGlevel>=1 )
@@ -2920,3 +2993,14 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 
 } /* PDDISTRIBUTE3D */
 
+
+
+/* Public API always returns fully constructed solve metadata. */
+float
+pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
+	     dScalePermstruct_t *ScalePermstruct,
+	     Glu_freeable_t *Glu_freeable, dLUstruct_t *LUstruct,
+	     gridinfo3d_t *grid3d)
+{
+    return slu_distribute_panels(options, n, A, ScalePermstruct, Glu_freeable, LUstruct, grid3d, 0);
+}

@@ -7,6 +7,7 @@
 
 #ifdef SLU_MI300A
 #include <algorithm>
+#include <system_error>
 /* Warm-up thread (SLU_LVL_FIX=1). The first rocBLAS calls of a process load their kernels and
    take a few tenths of a second, which used to fall on the first GPU panel. This helper does the
    same kinds of calls on small dummy matrices while the main thread works on the symbolic
@@ -14,9 +15,15 @@
    setLUstruct_GPU. It never touches solver data. The main thread joins it before the GPU set-up. */
 __global__ void slu_warm_kernel(int *p) { if (p) *p = 0; }
 static std::thread *sluWarmThread = nullptr;  /* only the main thread reads or changes this */
+static std::atomic<bool> sluWarmDone{true};
 static int sluWarmPool = 0;
 static std::vector<hipStream_t> sluWarmStreams;
 static std::vector<hipblasHandle_t> sluWarmHandles;
+extern "C" int slu_warm_active(void) { return sluWarmThread != nullptr; }
+extern "C" int slu_warm_pending(void)
+{
+    return !sluWarmDone.load(std::memory_order_acquire);
+}
 
 static void sluWarmBody(int dev, int masterCpu)
 {
@@ -60,6 +67,7 @@ static void sluWarmBody(int dev, int masterCpu)
     hipFree(A); hipFree(B); hipFree(C);
     hipblasDestroy(h);
     hipStreamDestroy(s);
+    sluWarmDone.store(true, std::memory_order_release);
 }
 
 extern "C" {
@@ -70,6 +78,7 @@ extern "C" {
         sluWarmPool = nstreams < 0 ? 0 : 3 * std::min(nstreams, MAX_CUDA_STREAMS);  /* 3 per look-ahead stream */
         int dev = 0;
         hipGetDevice(&dev);
+        sluWarmDone.store(false, std::memory_order_release);
         sluWarmThread = new std::thread(sluWarmBody, dev, sched_getcpu());
     }
     void slu_warm_join(void)
@@ -157,6 +166,48 @@ extern "C"
         
     }
 
+
+#ifdef SLU_MI300A
+    int_t *slu_grid_trs(int_t, dLUstruct_t *, gridinfo_t *);
+    float slu_finish_dist(superlu_dist_options_t *, int_t, dLUstruct_t *, gridinfo_t *, int_t *);
+
+    // Factor while a worker thread builds the metadata that only the solve needs.
+    // The handle owns all factorization descriptors. Only the worker uses Llu's
+    // column links and trees. Both threads read the immutable structure, and only
+    // the factorization changes the numerical values.
+    float slu_factor_with_dist(dLUgpu_Handle handle, superlu_dist_options_t *options,
+                               int_t n, dLUstruct_t *lu, gridinfo_t *grid)
+    {
+        int cpu = sched_getcpu();
+        float mem = 0;
+        // Isolate solve Allgathers from factorization broadcasts. The tree
+        // objects retain grid->comm for later solves, so only duplicate the
+        // transient row and column communicators used by their construction.
+        gridinfo_t solveGrid = *grid;
+        int_t *extrema = slu_grid_trs(n, lu, grid);
+        const bool distributed = !extrema && (grid->nprow > 1 || grid->npcol > 1);
+        if (distributed) {
+            MPI_Comm_dup(grid->rscp.comm, &solveGrid.rscp.comm);
+            MPI_Comm_dup(grid->cscp.comm, &solveGrid.cscp.comm);
+        }
+        std::thread worker;
+        try {
+            worker = std::thread([&]() {
+                sluPinAway(cpu);
+                mem = slu_finish_dist(options, n, lu, &solveGrid, extrema);
+            });
+        } catch (const std::system_error &) {  // no thread: one after the other
+            mem = slu_finish_dist(options, n, lu, &solveGrid, extrema);
+        }
+        pdgstrf3d_LUv1(handle);
+        if (worker.joinable()) worker.join();
+        if (distributed) {
+            MPI_Comm_free(&solveGrid.rscp.comm);
+            MPI_Comm_free(&solveGrid.cscp.comm);
+        }
+        return mem;
+    }
+#endif
 
     // Single precision:
     sLUgpu_Handle sCreateLUgpuHandle(int_t nsupers, int_t ldt_, strf3Dpartition_t *trf3Dpartition,

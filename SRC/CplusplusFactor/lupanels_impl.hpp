@@ -11,6 +11,7 @@
 // #include "lupanels.hpp"  //unneeded??
 #include "xlupanels.hpp"
 #include "superlu_blas.hpp"
+#include "slu_warm_prefix.hpp"
 
 template <typename Ftype>
 diagFactBufs_type<Ftype> **xLUstruct_t<Ftype>::initDiagFactBufsArr(int_t num_bufs, int_t ldt)
@@ -313,6 +314,19 @@ xLUstruct_t<Ftype>::xLUstruct_t(int_t nsupers_, int_t ldt_,
     if(superlu_acc_offload)
     {
     #if defined(HAVE_CUDA) || defined(HAVE_HIP)
+#ifdef SLU_MI300A
+        /* factor the first panels on the CPU until the warm-up thread has finished */
+        if constexpr (std::is_same<Ftype, double>::value) {
+            if (slu_warm_active() && sluEnvInt("SLU_OVERLAP_WARM", 0) &&
+                Pr*Pc == 1 && grid3d->zscp.Np == 1) {
+                auto *forest = sForests[myTreeIdxs[0]];
+                if (sluEnvInt("SLU_LVL", 0) && ldt <= 256 && forest && forest->nNodes &&
+                    !trf3Dpartition->myZeroTrIdxs[0] && !lPanelVec[forest->nodeList[0]].isEmpty())
+                    sluWarmPrefix(*this, forest);
+                slu_warm_join(); // publish streams and handles before setLUstruct_GPU
+            }
+        }
+#endif
         setLUstruct_GPU();  /* Set up LU structure and buffers on GPU */
 
         // TODO: remove it, checking is very slow

@@ -36,11 +36,16 @@ at the top-level directory.
 #include "superlu_upacked.h"
 #include "slu_parallel.h"
 #ifdef SLU_MI300A
+extern float slu_distribute_panels(superlu_dist_options_t *, int_t, SuperMatrix *,
+    dScalePermstruct_t *, Glu_freeable_t *, dLUstruct_t *, gridinfo3d_t *, int);
 /* CplusplusFactor/LUgpuCHandle_interface_impl.cu */
+extern float slu_factor_with_dist(dLUgpu_Handle, superlu_dist_options_t *, int_t,
+                                  dLUstruct_t *, gridinfo_t *);
 extern int slu_warm_enabled(void);
 extern void slu_warm_start(int nstreams);
 extern void slu_warm_join(void);
 extern void slu_warm_release(void);
+static int slu_env(const char *name) { const char *e = getenv(name); return e ? atoi(e) : 0; }
 #endif
 
 /* Device-resident batch factorization for pattern-reuse steps.  On by
@@ -833,6 +838,21 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
     const int warm = options->Fact != FACTORED && options->SolveOnly != YES && gpu3dVersion == 1 &&
                      options->batchCount == 0 && get_acc_offload(options) && slu_warm_enabled();
     if (warm && options->Fact != DOFACT) slu_warm_start(getNumLookAhead(options));
+
+    /* One process layer, solve on the CPU: build the solve metadata during the
+       factorization (SLU_OVERLAP_DIST). */
+    const int panelPath = options->Fact == DOFACT &&
+        options->SolveOnly != YES && gpu3dVersion == 1 && options->batchCount == 0 &&
+        grid3d->zscp.Np == 1 && get_acc_offload(options) && !get_acc_solve();
+    int deferDist = panelPath && slu_env("SLU_OVERLAP_DIST") && slu_threads_on("TRSCOMM");
+    if (deferDist && (grid->nprow > 1 || grid->npcol > 1)) {
+        /* The worker exchanges solve-tree metadata while the main thread broadcasts
+           numerical panels. All ranks must choose the same path. */
+        int provided, minimum;
+        MPI_Query_thread(&provided);
+        MPI_Allreduce(&provided, &minimum, 1, MPI_INT, MPI_MIN, grid->comm);
+        if (minimum < MPI_THREAD_MULTIPLE) deferDist = 0;
+    }
 #endif
     /* Batched pattern-reuse step whose device L/U the wrapper has already
        filled from the caller's values: A (the stacked host copy) is stale
@@ -1258,7 +1278,13 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		       from A, so the host L/U need not be refreshed here. */
 		    dist_mem_use = 0;
 		} else
-		dist_mem_use = pddistribute3d(options, n, A, ScalePermstruct,
+#ifdef SLU_MI300A
+                if (deferDist && parSymbFact == NO)
+                    dist_mem_use = slu_distribute_panels(options, n, A, ScalePermstruct,
+                                                         Glu_freeable, LUstruct, grid3d, 1);
+                else
+#endif
+                dist_mem_use = pddistribute3d(options, n, A, ScalePermstruct,
 					    Glu_freeable, LUstruct, grid3d);
 		stat->utime[DIST] = SuperLU_timer_() - t;
 
@@ -1359,13 +1385,22 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 #if defined(HAVE_CUDA) || defined(HAVE_HIP)
 #ifdef SLU_MI300A
                         if (warm) slu_warm_start(getNumLookAhead(options));  /* if not started yet */
-                        slu_warm_join();
+                        /* With SLU_OVERLAP_WARM the CPU factors the first panels until the warm-up
+                           thread has finished, and the constructor joins it. */
+                        if (warm && !(slu_env("SLU_OVERLAP_WARM") && grid3d->zscp.Np == 1 &&
+                                      grid->nprow == 1 && grid->npcol == 1))
+                            slu_warm_join();
 #endif
                         dLUgpu_Handle dLUgpu = dCreateLUgpuHandle(nsupers, ldt, trf3Dpartition, LUstruct, grid3d,
 					  SCT, options, stat, thresh, info);
 
 			/* call pdgstrf3d() in C++ code */
-			pdgstrf3d_LUv1(dLUgpu);
+#ifdef SLU_MI300A
+                        if (deferDist && parSymbFact == NO)
+                            dist_mem_use += slu_factor_with_dist(dLUgpu, options, n, LUstruct, grid);
+                        else
+#endif
+                            pdgstrf3d_LUv1(dLUgpu);
 
 
 			dCopyLUGPU2Host(dLUgpu, LUstruct);

@@ -15,6 +15,7 @@
             xlpanel_t<Ftype> &first = lPanelVec[g2lCol(perm_c_supno[0])];
             lvlOk = !first.isEmpty() && first.gpuPanel.val == first.val;
         }
+        if (warmNodes && !lvlOk) ABORT("Early panels need the level loop");
         if (lvlOk) {
             gpuStream_t s0 = A_gpu.cuStreams[0];
             /* node lists: plain host memory read by the GPU; each level writes its own
@@ -31,6 +32,11 @@
             bool handoff = false;
             for (int_t lvl = 0; lvl < maxTopoLevel; ++lvl) {
                 int_t kb = eTreeTopLims[lvl], ke = eTreeTopLims[lvl + 1];
+                if (ke <= warmNodes) continue;
+                // Finish a level that the CPU has started here. The pipeline
+                // can only start at an untouched level.
+                bool partial = kb < warmNodes;
+                if (partial) kb = warmNodes;
                 cls[0].clear(); cls[1].clear(); cls[2].clear(); rest.clear();
                 for (int_t j = kb; j < ke; ++j) {
                     int_t k = perm_c_supno[j];
@@ -43,7 +49,13 @@
                         rest.push_back(k);
                 }
                 size_t nel = cls[0].size() + cls[1].size() + cls[2].size();
-                if (nel < SLU_LVL_MINB) { lvlK0 = kb; lvlL0 = lvl; handoff = true; break; }
+                if (nel < SLU_LVL_MINB && !partial) {
+                    lvlK0 = kb; lvlL0 = lvl; handoff = true; break;
+                }
+                if (nel < SLU_LVL_MINB) {
+                    for (auto &c : cls) rest.insert(rest.end(), c.begin(), c.end());
+                    nel = 0;
+                }
                 if (!rest.empty() && slu_gpu_scatter_pending) {
                     gpuErrchk(gpuDeviceSynchronize());
                     slu_gpu_scatter_pending = false;
@@ -86,8 +98,8 @@
             stat->TinyPivots += *tiny - tiny0;
             free(hNodes);
             if (!iam && options->PrintStat == YES)
-                printf("MI300A level batching: %zu of %ld supernodes in %ld levels\n",
-                       used, (long)nnodes, nLevels);
+                printf("MI300A level batching: %zu of %ld supernodes in %ld levels, first %ld on the CPU\n",
+                       used, (long)nnodes, nLevels, (long)warmNodes);
             if (!handoff) return 0;
         }
     }
