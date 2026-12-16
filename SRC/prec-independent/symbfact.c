@@ -39,6 +39,9 @@ at the top-level directory.
 
 /* What type of supernodes we want */
 #define T2_SUPER
+#ifdef SLU_MI300A
+#include "sym_front.h"
+#endif
 
 
 /*
@@ -56,7 +59,7 @@ static int_t pivotL(const int jcol, int *perm_r, int *pivrow,
 static int_t set_usub(const int n, const int jcol, const int nseg,
 		      int *segrep, int *repfnz, Glu_persist_t *, Glu_freeable_t *);
 static void  pruneL(const int jcol, const int *perm_r, const int pivrow, const int nseg,
-		    const int *segrep, const int *repfnz, int_t *xprune,
+		    const int *segrep, int *repfnz, int_t *xprune,
 		    Glu_persist_t *, Glu_freeable_t *);
 
 
@@ -96,7 +99,7 @@ int_t symbfact
  )
 {
     int_t info;
-    int_t m, n, min_mn, nnz, j, i, k, irep;
+    int_t m, n, min_mn, nnz, j, i, k;
     int nseg, pivrow;
     int_t *iwork, *xprune, *xplore;
     int *i32work, *perm_r, *segrep, *repfnz, *marker, *parent;
@@ -147,6 +150,23 @@ int_t symbfact
 	ABORT("Malloc fails for desc[]");;
     relax_snode(n, etree, relax, desc, relax_end);
     SUPERLU_FREE(desc);
+#ifdef SLU_MI300A
+    if (m == n && n > 1 && Glu_freeable->nzlmax <= 2147483647 &&
+        getenv("SLU_SYM_FRONT") && atoi(getenv("SLU_SYM_FRONT")) == 1) {
+        int_t used = sym_front(A, relax_end, sp_ienv_dist(3, options),
+                               Glu_persist, Glu_freeable, perm_r, segrep, marker);
+        if (used) {
+            SUPERLU_FREE(iwork);
+            SUPERLU_FREE(i32work);
+            return -used;
+        }
+        ifill_dist(perm_r, m, SLU_EMPTY);
+        ifill_dist(marker, m, SLU_EMPTY);
+        Glu_persist->supno[0] = -1;
+        Glu_persist->xsup[0] = 0;
+        Glu_freeable->xlsub[0] = Glu_freeable->xusub[0] = 0;
+    }
+#endif
     
     for (j = 0; j < min_mn; ) {
 	if ( relax_end[j] != SLU_EMPTY ) { /* beginning of a relaxed snode */
@@ -181,12 +201,6 @@ int_t symbfact
 	    /* Prune columns [0:j-1] using column j. */
 	    pruneL(j, perm_r, pivrow, nseg, segrep, repfnz, xprune,
 		   Glu_persist, Glu_freeable);
-
-	    /* Reset repfnz[*] to prepare for the next column. */
-	    for (i = 0; i < nseg; i++) {
-		irep = segrep[i];
-		repfnz[irep] = SLU_EMPTY;
-	    }
 
 	    ++j;
 	} /* else */
@@ -858,7 +872,7 @@ static void pruneL
  const int  pivrow,  /* in */
  const int  nseg,    /* in */
  const int  *segrep, /* in */
- const int  *repfnz, /* in */
+ int        *repfnz, /* in/out: cleared for the next column */
  int_t      *xprune,     /* out */
  Glu_persist_t *Glu_persist,   /* global LU data structures (modified) */
  Glu_freeable_t *Glu_freeable
@@ -891,6 +905,9 @@ static void pruneL
 
 	/* Do not prune with a zero U-segment */
  	if ( repfnz[irep] == SLU_EMPTY ) continue;
+        /* DFS emits each representative once. Clear it on its last use
+           instead of revisiting all segments after pruning. */
+        repfnz[irep] = SLU_EMPTY;
 
 	/*
 	 * If irep has not been pruned & it has a nonzero in row L[pivrow,i]
