@@ -20,6 +20,7 @@ at the top-level directory.
  */
 
 #include "superlu_ddefs.h"
+#include "slu_parallel.h"
 
 #if 0
 #include "pdgstrf3d.h"
@@ -2578,6 +2579,11 @@ int_t permCol_SymbolicFact3d(superlu_dist_options_t *options, int n, SuperMatrix
     GACcolbeg = GACstore->colbeg;
     GACcolend = GACstore->colend;
     GACrowind = GACstore->rowind;
+    if (slu_threads_on("RELABEL")) {
+        int_t nzg = ((NCformat *) GA->Store)->colptr[n];
+#pragma omp parallel for schedule(static)
+        for (int_t q = 0; q < nzg; ++q) GACrowind[q] = perm_c[GACrowind[q]];
+    } else
     for (int_t j = 0; j < n; ++j)
     {
         for (int_t i = GACcolbeg[j]; i < GACcolend[j]; ++i)

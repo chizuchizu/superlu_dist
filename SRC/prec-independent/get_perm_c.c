@@ -29,6 +29,44 @@ at the top-level directory.
 #include "colamd.h"
 #endif
 
+#include <string.h>
+#include "slu_parallel.h"
+/* The structure of A'+A is needed twice for one factorization: here for the ordering, and in
+   sp_colorder() for the elimination tree. The ordering destroys its copy. With SLU_LVL3=1
+   another copy is kept for sp_colorder(). The key is the input matrix (arrays and sizes). */
+static struct { const void *colptr, *rowind; int_t n, nnz, bnz; int_t *b_colptr, *b_rowind; } atpa;
+static void atpa_drop(void)
+{
+    if (atpa.b_colptr) SUPERLU_FREE(atpa.b_colptr);
+    if (atpa.b_rowind) SUPERLU_FREE(atpa.b_rowind);
+    memset(&atpa, 0, sizeof(atpa));
+}
+static void atpa_keep(int_t n, NCformat *Astore, int_t bnz, const int_t *b_colptr, const int_t *b_rowind)
+{
+    atpa_drop();
+    if (!slu_threads_on("ATPA")) return;
+    int_t *cp = intMalloc_dist(n + 1), *ri = bnz ? intMalloc_dist(bnz) : NULL;
+    if (!cp || (bnz && !ri)) { if (cp) SUPERLU_FREE(cp); return; }
+#pragma omp parallel for schedule(static)
+    for (int_t i = 0; i <= n; ++i) cp[i] = b_colptr[i];
+#pragma omp parallel for schedule(static)
+    for (int_t i = 0; i < bnz; ++i) ri[i] = b_rowind[i];
+    atpa.colptr = Astore->colptr; atpa.rowind = Astore->rowind;
+    atpa.n = n; atpa.nnz = Astore->nnz; atpa.bnz = bnz;
+    atpa.b_colptr = cp; atpa.b_rowind = ri;
+}
+/* Called by sp_colorder() instead of at_plus_a_dist(): 1 = the kept copy was handed over. */
+int slu_atpa_take(int_t n, int_t nnz, int_t *colptr, int_t *rowind,
+                       int_t *bnz, int_t **b_colptr, int_t **b_rowind)
+{
+    if (!atpa.b_colptr || atpa.colptr != colptr || atpa.rowind != rowind ||
+        atpa.n != n || atpa.nnz != nnz) { atpa_drop(); return 0; }
+    *bnz = atpa.bnz; *b_colptr = atpa.b_colptr; *b_rowind = atpa.b_rowind;
+    atpa.b_colptr = atpa.b_rowind = NULL;
+    atpa_drop();
+    return 1;
+}
+
 void
 get_metis_dist(
 	  int_t n,         /* dimension of matrix B */
@@ -300,6 +338,62 @@ getata_dist(
     SUPERLU_FREE(t_rowind);
 }
 
+/* A'+A on OpenMP threads, with the output of the serial code below.
+   The transpose is the stable counting sort of slu_csr2csc (T's column k lists the
+   columns j of A in increasing order, as the serial transpose), and column j of B only
+   depends on columns j of A and T (a marker equal to j can only have been set for column j),
+   so each thread keeps its own marker array over a contiguous range of columns. */
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+static int threaded_at_plus_a(const int_t n, const int_t nz, int_t *colptr, int_t *rowind,
+                        int_t *bnz, int_t **b_colptr, int_t **b_rowind)
+{
+    int_t *t_colptr, *t_rowind, *cnt;
+    int nt = 1;
+#ifdef _OPENMP
+    nt = omp_get_max_threads();
+#endif
+    if (nt < 2 || n <= 0) return -1;
+    if (slu_csr2csc(n, n, nz, colptr, rowind, NULL, NULL, 0, &t_colptr, &t_rowind, NULL) != 0) return -1;
+    if (!(cnt = (int_t *) SUPERLU_MALLOC((n + 1) * sizeof(int_t)))) ABORT("SUPERLU_MALLOC fails for cnt[]");
+    int_t *bc = NULL, *br = NULL;
+#pragma omp parallel
+    {
+        int_t *marker = (int_t *) malloc(n * sizeof(int_t));
+        if (!marker) ABORT("malloc fails for marker[]");
+        for (int_t i = 0; i < n; ++i) marker[i] = -1;
+#pragma omp for schedule(static)
+        for (int_t j = 0; j < n; ++j) {
+            int_t c = 0;
+            marker[j] = j;
+            for (int_t i = colptr[j]; i < colptr[j+1]; ++i) { int_t k = rowind[i]; if (marker[k] != j) { marker[k] = j; ++c; } }
+            for (int_t i = t_colptr[j]; i < t_colptr[j+1]; ++i) { int_t k = t_rowind[i]; if (marker[k] != j) { marker[k] = j; ++c; } }
+            cnt[j] = c;
+        }
+#pragma omp single
+        {
+            if (!(bc = (int_t *) SUPERLU_MALLOC((n + 1) * sizeof(int_t)))) ABORT("SUPERLU_MALLOC fails for b_colptr[]");
+            int_t s = 0;
+            for (int_t j = 0; j < n; ++j) { bc[j] = s; s += cnt[j]; }
+            bc[n] = s;
+            if (s && !(br = (int_t *) SUPERLU_MALLOC(s * sizeof(int_t)))) ABORT("SUPERLU_MALLOC fails for b_rowind[]");
+        }
+        for (int_t i = 0; i < n; ++i) marker[i] = -1;
+#pragma omp for schedule(static)
+        for (int_t j = 0; j < n; ++j) {
+            int_t q = bc[j];
+            marker[j] = j;
+            for (int_t i = colptr[j]; i < colptr[j+1]; ++i) { int_t k = rowind[i]; if (marker[k] != j) { marker[k] = j; br[q++] = k; } }
+            for (int_t i = t_colptr[j]; i < t_colptr[j+1]; ++i) { int_t k = t_rowind[i]; if (marker[k] != j) { marker[k] = j; br[q++] = k; } }
+        }
+        free(marker);
+    }
+    *bnz = bc[n]; *b_colptr = bc; if (bc[n]) *b_rowind = br;
+    SUPERLU_FREE(cnt); SUPERLU_FREE(t_colptr); if (t_rowind) SUPERLU_FREE(t_rowind);
+    return 0;
+}
+
 /*! \brief
  *
  * <pre>
@@ -328,6 +422,8 @@ at_plus_a_dist(
     register int_t i, j, k, col, num_nz;
     int_t *t_colptr, *t_rowind; /* a column oriented form of T = A' */
     int_t *marker;
+
+    if ( slu_threads_on("ATPA") && threaded_at_plus_a(n, nz, colptr, rowind, bnz, b_colptr, b_rowind) == 0 ) return;
 
     if ( !(marker = (int_t*) SUPERLU_MALLOC( n * sizeof(int_t)) ) )
 	ABORT("SUPERLU_MALLOC fails for marker[]");
@@ -510,6 +606,7 @@ get_perm_c_dist(int pnum, int ispec, SuperMatrix *A, int *perm_c)
 			     &bnz, &b_colptr, &b_rowind);
 	      t = SuperLU_timer_() - t;
 	      /*printf("Form A'+A time = %8.3f\n", t);*/
+	      atpa_keep(n, Astore, bnz, b_colptr, b_rowind);
 #if ( PRNTlevel>=1 )
 	      if ( !pnum ) printf(".. Use minimum degree ordering on A'+A.\n");
 #endif
@@ -537,6 +634,7 @@ get_perm_c_dist(int pnum, int ispec, SuperMatrix *A, int *perm_c)
 	      if ( m != n ) ABORT("Matrix is not square");
 	      at_plus_a_dist(n, Astore->nnz, Astore->colptr, Astore->rowind,
 			     &bnz, &b_colptr, &b_rowind);
+	      atpa_keep(n, Astore, bnz, b_colptr, b_rowind);
 
 	      if ( bnz ) { /* non-empty adjacency structure */
 		  get_metis_dist(n, bnz, b_colptr, b_rowind, perm_c);

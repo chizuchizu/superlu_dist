@@ -35,7 +35,7 @@ include ../make.inc
 #
 # Precision independent routines
 #
-ALLAUX 	= sp_ienv.o etree.o sp_colorder.o get_perm_c.o \
+ALLAUX 	= sp_ienv.o etree.o sp_colorder.o get_perm_c.o slu_parallel.o \
 	  colamd.o mmd.o comm.o memory.o util.o gpu_api_utils.o superlu_grid.o \
 	  pxerr_dist.o superlu_timer.o symbfact.o psymbfact.o psymbfact_util.o \
 	  get_perm_c_parmetis.o mc64ad_dist.o xerr_dist.o smach_dist.o dmach_dist.o \

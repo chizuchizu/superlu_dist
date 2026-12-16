@@ -22,6 +22,7 @@ at the top-level directory.
  */
 
 #include "superlu_ddefs.h"
+#include "slu_parallel.h"
 #ifdef GPU_ACC
 #include "gpu_api_utils.h"
 #endif
@@ -101,6 +102,17 @@ dReDistribute_A(SuperMatrix *A, dScalePermstruct_t *ScalePermstruct,
     n = A->ncol;
     m_loc = Astore->m_loc;
     fst_row = Astore->fst_row;
+    /* One process sends nothing. The redistribution is a CSR -> CSC transpose of A with
+       the rows renumbered by Pc*Pr, done on threads. Same output as the code below. */
+    if (procs == 1 && slu_threads_on("CSC")) {
+        int_t *rmap = intMalloc_dist(m_loc > 0 ? m_loc : 1);
+#pragma omp parallel for schedule(static)
+        for (int_t ii = 0; ii < m_loc; ++ii) rmap[ii] = perm_c[perm_r[ii + fst_row]];
+        int rc = slu_csr2csc(m_loc, n, Astore->nnz_loc, Astore->rowptr, Astore->colind,
+                                  (double *) Astore->nzval, rmap, 0, colptr, rowind, a);
+        SUPERLU_FREE(rmap);
+        if (rc == 0) return 0;
+    }
     nnzToRecv = intCalloc_dist(2*procs);
     nnzToSend = nnzToRecv + procs;
 

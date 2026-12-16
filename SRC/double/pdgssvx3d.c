@@ -34,6 +34,7 @@ at the top-level directory.
 #include "superlu_ddefs.h"
 //#include "TRF3dV100/superlu_summit.h"
 #include "superlu_upacked.h"
+#include "slu_parallel.h"
 #ifdef SLU_MI300A
 /* CplusplusFactor/LUgpuCHandle_interface_impl.cu */
 extern int slu_warm_enabled(void);
@@ -1651,6 +1652,8 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		    }
 #endif
 
+		    /* only the GPU triangular solve reads the column copies of U */
+		    if (get_acc_solve() || !slu_threads_on("SKIPCONVU"))
 		    pdconvertU(options, grid, LUstruct, stat, n);
 
 		    // checkGPU(gpuFree(LUstruct->Llu->d_xsup));
@@ -1756,6 +1759,8 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		    int_t nsupers = getNsupers(n, LUstruct->Glu_persist);
 #ifdef GPU_ACC
 
+		    /* only the GPU triangular solve reads the column copies of U */
+		    if (get_acc_solve() || !slu_threads_on("SKIPCONVU"))
 		    pdconvertU(options, grid, LUstruct, stat, n);
 
 		    // checkGPU(gpuFree(LUstruct->Llu->d_xsup));

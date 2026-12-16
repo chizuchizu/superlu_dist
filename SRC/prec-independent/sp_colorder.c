@@ -19,6 +19,7 @@ at the top-level directory.
  * </pre>
  */
 #include "superlu_ddefs.h"
+#include "slu_parallel.h"
 
 
 /*! \brief
@@ -144,6 +145,8 @@ sp_colorder(superlu_dist_options_t *options, SuperMatrix *A, int *perm_c,
 	    int_t *c_colbeg, *c_colend;
 
 	    /* Form B = A + A'. */
+	    if (!slu_atpa_take(n, Astore->nnz, Astore->colptr, Astore->rowind,
+				    &bnz, &b_colptr, &b_rowind))   /* kept by the ordering */
 	    at_plus_a_dist(n, Astore->nnz, Astore->colptr, Astore->rowind,
 			   &bnz, &b_colptr, &b_rowind);
 
@@ -156,6 +159,11 @@ sp_colorder(superlu_dist_options_t *options, SuperMatrix *A, int *perm_c,
 		c_colbeg[perm_c[i]] = b_colptr[i]; 
 		c_colend[perm_c[i]] = b_colptr[i+1];
 	    }
+	    if (slu_threads_on("RELABEL")) {
+		int_t bz = b_colptr[n];
+#pragma omp parallel for schedule(static)
+		for (int_t q = 0; q < bz; ++q) b_rowind[q] = perm_c[b_rowind[q]];
+	    } else
 	    for (j = 0; j < n; ++j) {
 		for (i = c_colbeg[j]; i < c_colend[j]; ++i) {
 		    b_rowind[i] = perm_c[b_rowind[i]];

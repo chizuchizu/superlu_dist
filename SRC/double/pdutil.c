@@ -29,6 +29,8 @@ at the top-level directory.
 #include "gpu_api_utils.h"
 #endif
 
+#include "slu_parallel.h"
+
 /*! \brief Gather A from the distributed compressed row format to global A in compressed column format.
  */
 int pdCompRow_loc_to_CompCol_global
@@ -75,6 +77,27 @@ int pdCompRow_loc_to_CompCol_global
     rowptr = Astore->rowptr;
     colind = Astore->colind;
     n_loc = m_loc; /* NOTE: CURRENTLY ONLY WORK FOR SQUARE MATRIX */
+
+    /* With one process the gather is only a CSR -> CSC transpose. Do it on threads,
+       without messages to itself. */
+    if ( grid->nprow * grid->npcol == 1 && slu_threads_on("CSC") ) {
+        int_t *cp, *ri; double *av = NULL;
+        if ( slu_csr2csc(m_loc, n, nnz_loc, rowptr, colind, need_value ? a : NULL,
+                              NULL, fst_row, &cp, &ri, &av) == 0 ) {
+            GA->nrow  = A->nrow;
+            GA->ncol  = A->ncol;
+            GA->Stype = SLU_NC;
+            GA->Dtype = A->Dtype;
+            GA->Mtype = A->Mtype;
+            GAstore = GA->Store = (NCformat *) SUPERLU_MALLOC ( sizeof(NCformat) );
+            if ( !GAstore ) ABORT ("SUPERLU_MALLOC fails for GAstore");
+            GAstore->nnz = nnz_loc;
+            GAstore->colptr = cp;
+            GAstore->rowind = ri;
+            GAstore->nzval = need_value ? av : NULL;
+            return 0;
+        }
+    }
 
     /* ------------------------------------------------------------
        FIRST PHASE: TRANSFORM A INTO DISTRIBUTED COMPRESSED COLUMN.

@@ -13,6 +13,7 @@ at the top-level directory.
 
 
 #include "superlu_ddefs.h"
+#include "slu_parallel.h"
 #ifdef GPU_ACC
 #include "gpu_api_utils.h"
 #endif
@@ -2364,10 +2365,25 @@ pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 
 
 /* Count the nnzs per block column */
+	if (slu_threads_on("UCB")) {   /* independent per block column */
+#pragma omp parallel for schedule(dynamic, 256)
+	    for (int_t lb2 = 0; lb2 < nub; ++lb2) {
+		int_t k2 = lb2 * grid->npcol + mycol, kn2 = k2 < nsupers ? SuperSize( k2 ) : 0, c2 = 0;
+		for (int_t ub2 = 0; ub2 < Urbs[lb2]; ++ub2) {
+		    int_t ik2 = Ucb_indptr[lb2][ub2].lbnum, i2 = Ucb_indptr[lb2][ub2].indpos + UB_DESCRIPTOR;
+		    int_t gik2 = ik2 * grid->nprow + myrow, ikl2 = FstBlockC( gik2+1 );
+		    for (int_t jj2 = 0; jj2 < kn2; ++jj2) {
+			int_t fnz2 = Ufstnz_br_ptr[ik2][i2 + jj2];
+			if ( fnz2 < ikl2 ) c2 += ikl2 - fnz2;
+		    }
+		}
+		Unnz[lb2] = c2;
+	    }
+	} else
 	for (lb = 0; lb < nub; ++lb) {
 		Unnz[lb] = 0;
 		k = lb * grid->npcol + mycol;/* Global block number, column-wise. */
-		knsupc = SuperSize( k );
+		knsupc = k < nsupers ? SuperSize( k ) : 0;
 		// printf("ID %5d lb %5d Urbs[lb] %10d\n",superGridMap[0],lb, Urbs[lb+nub]);
 		for (ub = 0; ub < Urbs[lb]; ++ub) {
 			ik = Ucb_indptr[lb][ub].lbnum; /* Local block number, row-wise. */

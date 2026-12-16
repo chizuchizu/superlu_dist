@@ -54,6 +54,7 @@ set(sources
   prec-independent/etree.c 
   prec-independent/sp_colorder.c
   prec-independent/get_perm_c.c
+  prec-independent/slu_parallel.c
   prec-independent/mmd.c
   prec-independent/comm.c
   prec-independent/memory.c

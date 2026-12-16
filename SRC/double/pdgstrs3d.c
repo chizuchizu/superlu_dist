@@ -29,6 +29,7 @@ at the top-level directory.
  */
 #include <math.h>
 #include "superlu_ddefs.h"
+#include "slu_parallel.h"
 #define ISEND_IRECV
 
 // Broadcast the RHS to all grids from grid 0
@@ -416,6 +417,9 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
     long int *Ucb_valoffset;
     int *h_recv_cnt;
     int *h_recv_cnt_u;
+    /* With one process in a row or column scope the MPI_Allgather and Allgatherv calls per
+       supernode are only copies. Do them directly. */
+    const int direct = slu_threads_on("TRSCOMM");
 
     /* Reconstruct the global L structure and compute the communication metadata */
 
@@ -540,6 +544,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                 // fflush(stdout);
                 pc = PCOL( jb, grid );
                 count = rowcounts[lk];
+                if (direct && cscp->Np == 1) recvcounts[0] = count; else
                 MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, cscp->comm);
                 displs[0] = 0;
                 nbg=0;
@@ -552,6 +557,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                     {
                         displs[i+1] = displs[i] + recvcounts[i];
                     }
+                    if (direct && cscp->Np == 1) { if (count) memcpy(tmpglo, rowlists[lk], count * sizeof(int_t)); } else
                     MPI_Allgatherv(rowlists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, cscp->comm);
                 }
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j]=3*nsupers;
@@ -655,6 +661,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                 pr = PROW( ib, grid );
 
                 count = colcounts[lk];
+                if (direct && rscp->Np == 1) recvcounts[0] = count; else
                 MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, rscp->comm);
                 displs[0] = 0;
                 nbg=0;
@@ -667,6 +674,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                     {
                         displs[i+1] = displs[i] + recvcounts[i];
                     }
+                    if (direct && rscp->Np == 1) { if (count) memcpy(tmpglo, collists[lk], count * sizeof(int_t)); } else
                     MPI_Allgatherv(collists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, rscp->comm);
                 }
                 for (int_t j=0;j<grid->npcol;++j)ActiveFlag[j]=-3*nsupers;
@@ -867,6 +875,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
             if(supernodeMask[jb]>0){
                 pc = PCOL( jb, grid );
                 count = rowcounts[lk];
+                if (direct && cscp->Np == 1) recvcounts[0] = count; else
                 MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, cscp->comm);
                 displs[0] = 0;
                 nbg=0;
@@ -879,9 +888,9 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                     {
                         displs[i+1] = displs[i] + recvcounts[i];
                     }
+                    if (direct && cscp->Np == 1) { if (count) memcpy(tmpglo, rowlists[lk], count * sizeof(int_t)); } else
                     MPI_Allgatherv(rowlists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, cscp->comm);
                 }
-
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j]=-3*nsupers;
                 for (int_t j=0;j<grid->nprow;++j)ActiveFlag[j+grid->nprow]=j;
                 for (int_t j=0;j<grid->nprow;++j)ranks[j]=-1;
@@ -980,6 +989,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                 pr = PROW( ib, grid );
 
                 count = colcounts[lk];
+                if (direct && rscp->Np == 1) recvcounts[0] = count; else
                 MPI_Allgather(&count, 1, MPI_INT, recvcounts, 1, MPI_INT, rscp->comm);
                 displs[0] = 0;
                 nbg=0;
@@ -992,6 +1002,7 @@ int dtrs_compute_communication_structure(superlu_dist_options_t *options, int_t 
                     {
                         displs[i+1] = displs[i] + recvcounts[i];
                     }
+                    if (direct && rscp->Np == 1) { if (count) memcpy(tmpglo, collists[lk], count * sizeof(int_t)); } else
                     MPI_Allgatherv(collists[lk], count, mpi_int_t, tmpglo, recvcounts, displs, mpi_int_t, rscp->comm);
                 }
                 for (int_t j=0;j<grid->npcol;++j)ActiveFlag[j]=3*nsupers;

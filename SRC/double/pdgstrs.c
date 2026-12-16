@@ -28,6 +28,7 @@ at the top-level directory.
  */
 #include <math.h>
 #include "superlu_ddefs.h"
+#include "slu_parallel.h"
 #ifndef CACHELINE
 #define CACHELINE 64  /* bytes, Xeon Phi KNL, Cori haswell, Edision */
 #endif
@@ -985,6 +986,32 @@ pdCompute_Diag_Inv(int_t n, dLUstruct_t *LUstruct,gridinfo_t *grid,
      * Compute inverse of L(lk,lk).
      *---------------------------------------------------*/
 
+     const int threaded = slu_threads_on("DIAGINV");
+     if ( threaded ) {
+	 /* The diagonal blocks are independent. Same operations per block as in the loop below.
+	    One serial dtrtri first, so that LAPACK's lazy initialisation is not raced. */
+	 double d1 = 1.0; int one1 = 1, inf1;
+	 dtrtri_("L","U",&one1,&d1,&one1,&inf1);
+#pragma omp parallel for schedule(dynamic, 64)
+	 for (int_t kk = 0; kk < nsupers; ++kk) {
+	     if ( myrow != PROW( kk, grid ) || mycol != PCOL( kk, grid ) ) continue;
+	     int_t lkk = LBj( kk, grid );
+	     int_t *lsubk = Lrowind_bc_ptr[lkk];
+	     if ( !lsubk ) continue;
+	     double *lu = Lnzval_bc_ptr[lkk], *Li = Linv_bc_ptr[lkk], *Ui = Uinv_bc_ptr[lkk];
+	     int nr = lsubk[1], kn = SuperSize( kk ), inf;
+	     for (int jj = 0; jj < kn; jj++)
+		 for (int ii = 0; ii < kn; ii++) { Li[jj*kn+ii] = zero; Ui[jj*kn+ii] = zero; }
+	     for (int jj = 0; jj < kn; jj++) {
+		 Li[jj*kn+jj] = one;
+		 for (int ii = jj+1; ii < kn; ii++) Li[jj*kn+ii] = lu[jj*nr+ii];
+		 for (int ii = 0; ii < jj+1; ii++) Ui[jj*kn+ii] = lu[jj*nr+ii];
+	     }
+	     dtrtri_("L","U",&kn,Li,&kn,&inf);
+	     dtrtri_("U","N",&kn,Ui,&kn,&inf);
+	 }
+     }
+     else
      for (k = 0; k < nsupers; ++k) {
          krow = PROW( k, grid );
 	 if ( myrow == krow ) {
