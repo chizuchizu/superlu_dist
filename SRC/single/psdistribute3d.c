@@ -171,7 +171,6 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
     int_t *Lrb_length; /* L block length; size ceil(NSUPERS/Pr)             */
     int_t *Lrb_number; /* global block number; size ceil(NSUPERS/Pr)        */
     int_t *Lrb_indptr; /* pointers to L index[]; size ceil(NSUPERS/Pr)      */
-    int_t *Lrb_valptr; /* pointers to L nzval[]; size ceil(NSUPERS/Pr)      */
 	int_t *ActiveFlag;
 	int_t *ActiveFlagAll;
 	int_t Iactive;
@@ -550,8 +549,6 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	    ABORT("Malloc fails for Lrb_number[].");
 	if ( !(Lrb_indptr = intMalloc_dist(k)) )
 	    ABORT("Malloc fails for Lrb_indptr[].");
-	if ( !(Lrb_valptr = intMalloc_dist(k)) )
-	    ABORT("Malloc fails for Lrb_valptr[].");
 	if ( !(dense = floatCalloc_dist(ldaspa * sp_ienv_dist(3,options))) )
 	    ABORT("Calloc fails for SPA dense[].");
 
@@ -562,7 +559,7 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	    ABORT("Calloc fails for bmod[].");
 
 	/* ------------------------------------------------ */
-	mem_use += 6.0*k*iword + ldaspa*sp_ienv_dist(3,options)*dword;
+	mem_use += 5.0*k*iword + ldaspa*sp_ienv_dist(3,options)*dword;
 
 	k = CEILING( nsupers, grid->npcol );/* Number of local block columns */
 
@@ -791,8 +788,6 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 				len1 = len + BC_HEADER + nrbl * LB_DESCRIPTOR;
 				if ( !(index = intMalloc_dist(len1)) )
 				ABORT("Malloc fails for index[]");
-				if (!(lusup = (float*)SUPERLU_MALLOC(len*nsupc * sizeof(float))))
-				ABORT("Malloc fails for lusup[]");
 				if ( !(Lindval_loc_bc_ptr[ljb] = intCalloc_dist(nrbl*3)) )
 				ABORT("Malloc fails for Lindval_loc_bc_ptr[ljb][]");
 				myrow = MYROW( iam, grid );
@@ -815,25 +810,20 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 				index[0] = nrbl;  /* Number of row blocks */
 				index[1] = len;   /* LDA of the nzval[] */
 				next_lind = BC_HEADER;
-				next_lval = 0;
 				for (k = 0; k < nrbl; ++k) {
 				gb = Lrb_number[k];
 				lb = LBi( gb, grid );
 				len = Lrb_length[lb];
 				Lindval_loc_bc_ptr[ljb][k] = lb;
 				Lindval_loc_bc_ptr[ljb][k+nrbl] = next_lind;
-				Lindval_loc_bc_ptr[ljb][k+nrbl*2] = next_lval;
 				Lrb_length[lb] = 0;  /* Reset vector of block length */
 				index[next_lind++] = gb; /* Descriptor */
 				index[next_lind++] = len;
 				Lrb_indptr[lb] = next_lind;
-				Lrb_valptr[lb] = next_lval;
 				next_lind += len;
-				next_lval += len;
 				}
-				/* Propagate the compressed row subscripts to Lindex[],
-						and the initial values of A from SPA into Lnzval[]. */
-				len = index[1];  /* LDA of lusup[] */
+				/* Propagate the compressed row subscripts to Lindex[]. */
+				len = index[1];  /* LDA of the nzval[] */
 				for (i = istart; i < xlsub[fsupc+1]; ++i) {
 				irow = lsub[i];
 				gb = BlockNum( irow );
@@ -841,22 +831,12 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 					lb = LBi( gb, grid );
 					k = Lrb_indptr[lb]++; /* Random access a block */
 					index[k] = irow;
-					k = Lrb_valptr[lb]++;
-					irow = ilsum[lb] + irow - FstBlockC( gb );
-					for (j = 0, dense_col = dense; j < nsupc; ++j) {
-					lusup[k] = dense_col[irow];
-					dense_col[irow] = zero;
-					k += len;
-					dense_col += ldaspa;
-					}
 				}
 				} /* for i ... */
 
 				Lrowind_bc_ptr[ljb] = index;
-				Lnzval_bc_ptr[ljb] = lusup;
 
-				/* sort Lindval_loc_bc_ptr[ljb], Lrowind_bc_ptr[ljb]
-							and Lnzval_bc_ptr[ljb] here.  */
+				/* sort Lindval_loc_bc_ptr[ljb] and Lrowind_bc_ptr[ljb] here.  */
 				if(nrbl>1){
 					krow = PROW( jb, grid );
 					if(myrow==krow){ /* skip the diagonal block */
@@ -888,20 +868,32 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 
 					Lindval_loc_bc_ptr[ljb][i+nrbl] = idx_indx - LB_DESCRIPTOR - nbrow;
 
-					for (jj=0;jj<nbrow;jj++){
-						k=idx_lusup;
-						k1=Lindval_loc_bc_ptr[ljb][i+nrbl*2]+jj;
-						for (j = 0; j < nsupc; ++j) {
-							lusup_srt[k] = lusup[k1];
-							k += len;
-							k1 += len;
-						}
-						idx_lusup++;
-					}
-					Lindval_loc_bc_ptr[ljb][i+nrbl*2] = idx_lusup - nbrow;
+					Lindval_loc_bc_ptr[ljb][i+nrbl*2] = idx_lusup;
+					idx_lusup += nbrow;
 				}
 
-				SUPERLU_FREE(lusup);
+				/* Move the initial values of A from SPA into Lnzval[], block by
+				   block in the sorted order. The columns are independent of
+				   each other; a small supernode is not worth the threads. */
+				lloc = Lindval_loc_bc_ptr[ljb];
+#ifdef _OPENMP
+#pragma omp parallel for if (len*nsupc > 10000)
+#endif
+				for (int_t jcol = 0; jcol < nsupc; ++jcol) {
+					float *spa_col = &dense[jcol*ldaspa];
+					float *nzval_col = &lusup_srt[jcol*len];
+					for (int_t ib1 = 0; ib1 < nrbl; ++ib1) {
+						int_t *rows = &index_srt[lloc[ib1+nrbl]]; /* block descriptor */
+						int_t nrows = rows[1];
+						int_t shift = ilsum[lloc[ib1]] - FstBlockC( rows[0] );
+						rows += LB_DESCRIPTOR;
+						for (int_t ir = 0; ir < nrows; ++ir) {
+							*nzval_col++ = spa_col[shift + rows[ir]];
+							spa_col[shift + rows[ir]] = zero;
+						}
+					}
+				}
+
 				SUPERLU_FREE(index);
 
 				Lrowind_bc_ptr[ljb] = index_srt;
@@ -1093,11 +1085,10 @@ psdistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	SUPERLU_FREE(Lrb_length);
 	SUPERLU_FREE(Lrb_number);
 	SUPERLU_FREE(Lrb_indptr);
-	SUPERLU_FREE(Lrb_valptr);
 	SUPERLU_FREE(dense);
 
 	k = CEILING( nsupers, grid->nprow ); /* Number of local block rows */
-	mem_use -=  (k*8)*iword+ldaspa*sp_ienv_dist(3,options)*dword;
+	mem_use -=  (k*7)*iword+ldaspa*sp_ienv_dist(3,options)*dword;
 
 	/* Find the maximum buffer size. */
 	MPI_Allreduce(mybufmax, Llu->bufmax, NBUFFERS, mpi_int_t,
