@@ -191,13 +191,17 @@ __device__ void scatterGPU_dev(
     int iSt, int jSt,
     Ftype *gemmBuff, int LDgemmBuff,
     xlpanelGPU_t<Ftype>& lpanel, xupanelGPU_t<Ftype>& upanel,
-    xLUstructGPU_t<Ftype> *dA
+    xLUstructGPU_t<Ftype> *dA,
+    int S = 0   /* > 0: this workgroup does only S columns per thread, see scatterGPU_split */
 )
 {
     // calculate gi,gj
     int ii = iSt + blockIdx.x;
     int jj = jSt + blockIdx.y;
     int threadId = threadIdx.x;
+
+    if (S > 0 && blockIdx.z * S * (blockDim.x / lpanel.nbrow(ii)) >= upanel.nbcol(jj))
+        return;   /* no columns left for this workgroup */
 
     int gi = lpanel.gid(ii);
     int gj = upanel.gid(jj);
@@ -278,9 +282,15 @@ __device__ void scatterGPU_dev(
         /* 1D threads are logically arranged in 2D shape. */
         int i = threadId % nrows;
         int j = threadId / nrows;
+        int jLast = ncols;
+        if (S > 0)
+        {
+            j += blockIdx.z * S * colsPerThreadBlock;
+            jLast = SUPERLU_MIN(ncols, (int)(blockIdx.z + 1) * S * colsPerThreadBlock);
+        }
 
 #pragma unroll 4
-        while (j < ncols)
+        while (j < jLast)
         {
 
 #define ATOMIC_SCATTER
@@ -306,6 +316,21 @@ __global__ void scatterGPU(
 {
     scatterGPU_dev(iSt, jSt, gemmBuff, LDgemmBuff, lpanel, upanel, dA);
 }
+
+#ifdef SLU_MI300A
+/* The same scatter with several workgroups per block pair (grid z). Each of them takes at most
+   S columns per thread. With one workgroup a wide block pair keeps a single compute unit busy
+   while the others wait. */
+template <typename Ftype>
+__global__ void scatterGPU_split(
+    int iSt, int jSt, int S,
+    Ftype *gemmBuff, int LDgemmBuff,
+    xlpanelGPU_t<Ftype> lpanel, xupanelGPU_t<Ftype> upanel,
+    xLUstructGPU_t<Ftype> *dA)
+{
+    scatterGPU_dev(iSt, jSt, gemmBuff, LDgemmBuff, lpanel, upanel, dA, S);
+}
+#endif
 
 template <typename Ftype>
 __global__ void scatterGPU_batch(
@@ -353,6 +378,38 @@ void scatterGPU_driver(
 
     gpuErrchk(gpuGetLastError());
 }
+
+#ifdef SLU_MI300A
+/* SLU_SCAT_S: columns per thread and workgroup, default 8. 0 = one workgroup per block pair. */
+template <typename Ftype>
+void scatterGPU_splitDriver(
+    int iSt, int iEnd, int jSt, int jEnd, Ftype *gemmBuff, int LDgemmBuff,
+    int maxSuperSize, int ldt, xlpanel_t<Ftype> &lpanel, xupanel_t<Ftype> &upanel,
+    xLUstructGPU_t<Ftype> *dA, gpuStream_t cuStream
+)
+{
+    static const int S = sluEnvInt("SLU_SCAT_S", 8);
+    if (S <= 0)
+    {
+        scatterGPU_driver<Ftype>(iSt, iEnd, jSt, jEnd, gemmBuff, LDgemmBuff, maxSuperSize, ldt,
+                                 lpanel.gpuPanel, upanel.gpuPanel, dA, cuStream);
+        return;
+    }
+    /* workgroups needed by the tallest and the widest block of this call */
+    int maxRows = 1, maxCols = 1;
+    for (int i = iSt; i < iEnd; ++i) maxRows = SUPERLU_MAX(maxRows, (int)lpanel.nbrow(i));
+    for (int j = jSt; j < jEnd; ++j) maxCols = SUPERLU_MAX(maxCols, (int)upanel.nbcol(j));
+    const int colsPerGroup = S * (ldt / maxRows);
+
+    dim3 dimBlock(ldt); // 1d thread
+    dim3 dimGrid(iEnd - iSt, jEnd - jSt, (maxCols + colsPerGroup - 1) / colsPerGroup);
+    size_t sharedMemorySize = 3 * maxSuperSize * sizeof(int_t);
+    slu_gpu_scatter_pending = true;
+    scatterGPU_split<Ftype><<<dimGrid, dimBlock, sharedMemorySize, cuStream>>>(
+        iSt, jSt, S, gemmBuff, LDgemmBuff, lpanel.gpuPanel, upanel.gpuPanel, dA);
+    gpuErrchk(gpuGetLastError());
+}
+#endif
 
 template <typename Ftype>
 void scatterGPU_batchDriver(
@@ -450,11 +507,17 @@ int_t xLUstruct_t<Ftype>::dSchurComplementUpdateGPU(
                                 A_gpu.gpuGemmBuffs[streamId], gemm_m);
 	    stat->ops[FACT] += 2 * gemm_m * gemm_n * gemm_k;
 
+#ifdef SLU_MI300A
+            scatterGPU_splitDriver<Ftype>(
+                iSt, iEnd, jSt, jEnd, A_gpu.gpuGemmBuffs[streamId], gemm_m,
+                A_gpu.maxSuperSize, ldt, lpanel, upanel, dA_gpu, cuStream);
+#else
             scatterGPU_driver<Ftype>(
                 iSt, iEnd, jSt, jEnd, A_gpu.gpuGemmBuffs[streamId], gemm_m,
                 A_gpu.maxSuperSize, ldt, lpanel.gpuPanel, upanel.gpuPanel,
                 dA_gpu, cuStream
             );
+#endif
     	    stat->ops[FACT] += gemm_m * gemm_n; // scatter
 
         }
@@ -637,18 +700,21 @@ int_t xLUstruct_t<Ftype>::dSchurCompUpdatePartGPU(
 
     stat->ops[FACT] += 2 * gemm_m * gemm_n * gemm_k;
 
+#ifdef SLU_MI300A
+    scatterGPU_splitDriver<Ftype>(
+        iSt, iEnd, jSt, jEnd, gemmBuff, gemm_m,
+        A_gpu.maxSuperSize, ldt, lpanel, upanel, dA_gpu, cuStream);
+#else
     // setting up scatter
     dim3 dimBlock(ldt); // 1d thread
     dim3 dimGrid(iEnd - iSt, jEnd - jSt);
     size_t sharedMemorySize = 3 * A_gpu.maxSuperSize * sizeof(int_t);
 
-#ifdef SLU_MI300A
-    slu_gpu_scatter_pending = true;
-#endif
     scatterGPU<Ftype><<<dimGrid, dimBlock, sharedMemorySize, cuStream>>>(
         iSt, jSt,
         gemmBuff, gemm_m,
         lpanel.gpuPanel, upanel.gpuPanel, dA_gpu);
+#endif
 
     stat->ops[FACT] += gemm_m * gemm_n; // scatter
     
