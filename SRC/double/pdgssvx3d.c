@@ -33,6 +33,7 @@ at the top-level directory.
 
 #include "superlu_ddefs.h"
 #include "slu_leaf_pipe.h"
+#include <math.h>
 //#include "TRF3dV100/superlu_summit.h"
 #include "superlu_upacked.h"
 #include "slu_parallel.h"
@@ -716,7 +717,17 @@ static void dbatch_build_fast_solve_maps(superlu_dist_options_t *options, int_t 
  * </pre>
  */
 
-void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
+#ifdef SLU_MI300A
+static int lu_complete; /* set when pdgssvx3d_once() has built complete L and U structures */
+
+/* One factorization and solve, without the final check of the answer.
+   pdgssvx3d() at the end of this file calls it and checks the answer. */
+#define PDGSSVX3D static void pdgssvx3d_once
+#else
+#define PDGSSVX3D void pdgssvx3d
+#endif
+
+PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 			   dScalePermstruct_t *ScalePermstruct,
 			   double B[], int ldb, int nrhs, gridinfo3d_t *grid3d,
 			   dLUstruct_t *LUstruct, dSOLVEstruct_t *SOLVEstruct,
@@ -1505,6 +1516,10 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 		    // dDumpLblocks3D(nsupers, grid3d, LUstruct->Glu_persist, LUstruct->Llu);
 		}
 	    } // matching if not SolveOnly ... end Factorization
+
+#ifdef SLU_MI300A
+	    lu_complete = 1;
+#endif
 
 	    /* Now proceed with the Solve setup */
 	    if (get_new3dsolve()){
@@ -2434,3 +2449,146 @@ void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
 	CHECK_MALLOC(iam, "Exit pdgssvx3d()");
 #endif
 }
+
+#ifdef SLU_MI300A
+/* Largest componentwise backward error accepted as a correct answer. */
+#define SAFE_BERR 1e-10
+/* Without IterRefine the answer is only refined when its backward error is above this,
+   which is about the largest value of the unmodified code on our test matrices. */
+#define SAFE_STOP 1e-14
+extern double drefine_stop; /* pdgsrfs.c */
+
+/* Is the answer good on every process? berr is only set on layer 0 by some
+   solve paths, so the other layers start from 0. The maximum taken inside the
+   refinement can hide a NaN, so the entries of x are checked too. */
+static int answer_is_good(int verbose, SuperMatrix *A, double B[], int ldb, int nrhs,
+			  double *berr, gridinfo3d_t *grid3d)
+{
+    int_t m_loc = ((NRformat_loc *) A->Store)->m_loc;
+    double worst[2] = {0.0, 0.0}; /* backward error, any bad value */
+
+    for (int j = 0; j < nrhs; ++j) {
+	if (!(berr[j] >= 0.0 && berr[j] <= SAFE_BERR)) worst[1] = 1.0;
+	if (berr[j] > worst[0]) worst[0] = berr[j];
+	for (int_t i = 0; i < m_loc; ++i)
+	    if (!isfinite(B[i + (size_t) j * ldb])) worst[1] = 1.0;
+    }
+    MPI_Allreduce(MPI_IN_PLACE, worst, 2, MPI_DOUBLE, MPI_MAX, grid3d->comm);
+    if (verbose && !grid3d->iam)
+	printf("SAFE: backward error %.2e, %s\n", worst[0], worst[1] == 0.0 ? "accepted" : "NOT accepted");
+    return worst[1] == 0.0;
+}
+
+/*! \brief Solve A*X=B and check the answer. Arguments: see the top of this file.
+ *
+ * Static pivoting can meet zero or very small pivots and then give a wrong X
+ * without any error. Therefore
+ *   1. the backward error of the answer is always measured, and the answer is refined
+ *      if the error is large (or if options->IterRefine asks for it),
+ *   2. if it is not accepted, or a zero pivot was found, the matrix is factored
+ *      once more with options->ReplaceTinyPivot switched (Fact = DOFACT only),
+ *   3. if that does not help either, info > 0 is returned: the column of the
+ *      zero pivot, or n+1 when the answer is not accurate.
+ * SLU_SAFE=0 switches all of this off. It is also off when X stays on the GPU
+ * (GPURES), for batches, for SolveOnly, and for ILU, which is approximate by design.
+ */
+void pdgssvx3d(superlu_dist_options_t *options, SuperMatrix *A,
+	       dScalePermstruct_t *ScalePermstruct,
+	       double B[], int ldb, int nrhs, gridinfo3d_t *grid3d,
+	       dLUstruct_t *LUstruct, dSOLVEstruct_t *SOLVEstruct,
+	       double *berr, SuperLUStat_t *stat, int *info)
+{
+    const char *env = getenv("SLU_SAFE");
+    if ((env && atoi(env) == 0) || nrhs <= 0 || options->SolveOnly == YES ||
+	options->GPURES == YES || options->batchCount > 0 ||
+	options->ILU_level != SLU_EMPTY) {
+	pdgssvx3d_once(options, A, ScalePermstruct, B, ldb, nrhs, grid3d,
+		       LUstruct, SOLVEstruct, berr, stat, info);
+	return;
+    }
+
+    const superlu_dist_options_t opt0 = *options;
+    const int can_retry = options->Fact == DOFACT;
+    const int_t m = A->nrow, n = A->ncol;
+    const int keep_r = options->RowPerm == MY_PERMR, keep_c = options->ColPerm == MY_PERMC;
+    double *B0 = NULL;
+    int *perm_r0 = NULL, *perm_c0 = NULL;
+    size_t lenB = (size_t) ldb * nrhs;
+
+    if (can_retry) { /* the inputs that the first attempt overwrites */
+	if (lenB) {
+	    if (!(B0 = doubleMalloc_dist(lenB))) ABORT("Malloc fails for B0[].");
+	    memcpy(B0, B, lenB * sizeof(double));
+	}
+	if (keep_r) {
+	    perm_r0 = int32Malloc_dist(m);
+	    memcpy(perm_r0, ScalePermstruct->perm_r, m * sizeof(int));
+	}
+	if (keep_c) {
+	    perm_c0 = int32Malloc_dist(n);
+	    memcpy(perm_c0, ScalePermstruct->perm_c, n * sizeof(int));
+	}
+    }
+
+    int first_info = 0;
+    for (int attempt = 0; ; ++attempt) {
+	if (options->IterRefine == NOREFINE) {
+	    options->IterRefine = SLU_DOUBLE;
+	    drefine_stop = SAFE_STOP;
+	}
+	for (int j = 0; j < nrhs; ++j) berr[j] = grid3d->zscp.Iam == 0 ? -1.0 : 0.0;
+	lu_complete = 0;
+	pdgssvx3d_once(options, A, ScalePermstruct, B, ldb, nrhs, grid3d,
+		       LUstruct, SOLVEstruct, berr, stat, info);
+	drefine_stop = 0.0;
+
+	/* All processes must take the same decision. */
+	int any_info = *info;
+	MPI_Allreduce(MPI_IN_PLACE, &any_info, 1, MPI_INT, MPI_MAX, grid3d->comm);
+	if (*info == 0) *info = any_info;
+
+	if (*info == 0 && !answer_is_good(options->PrintStat == YES, A, B, ldb, nrhs, berr, grid3d)) *info = n + 1;
+	if (*info == 0) break;
+
+	/* The symbolic phase can stop early; then there is nothing to free or repeat. */
+	int again = can_retry && attempt == 0 && lu_complete && *info > 0 && *info <= n + 1;
+	MPI_Allreduce(MPI_IN_PLACE, &again, 1, MPI_INT, MPI_MIN, grid3d->comm);
+	if (!again) {
+	    if (first_info) *info = first_info;
+	    if (!grid3d->iam)
+		printf("SAFE: no accurate answer found, info = %d\n", *info);
+	    break;
+	}
+
+	first_info = *info;
+	if (!grid3d->iam)
+	    printf("SAFE: %s (info = %d); factoring again with ReplaceTinyPivot = %s\n",
+		   *info <= n ? "zero pivot" : "answer not accurate", *info,
+		   opt0.ReplaceTinyPivot == YES ? "NO" : "YES");
+
+	/* Free everything the first attempt built, as the example drivers do. */
+	if (options->SolveInitialized == YES) {
+	    dSolveFinalize(options, SOLVEstruct);
+	    if (get_acc_solve()) pdgstrs_delete_device_lsum_x(SOLVEstruct);
+	}
+	dDestroy_LU(n, &(grid3d->grid2d), LUstruct);
+	dDestroy_A3d_gathered_on_2d(SOLVEstruct, grid3d);
+	dScalePermstructFree(ScalePermstruct);
+	dLUstructFree(LUstruct);
+	dScalePermstructInit(m, n, ScalePermstruct);
+	dLUstructInit(n, LUstruct);
+
+	*options = opt0;
+	options->ReplaceTinyPivot = opt0.ReplaceTinyPivot == YES ? NO : YES;
+	if (lenB) memcpy(B, B0, lenB * sizeof(double));
+	if (keep_r) memcpy(ScalePermstruct->perm_r, perm_r0, m * sizeof(int));
+	if (keep_c) memcpy(ScalePermstruct->perm_c, perm_c0, n * sizeof(int));
+    }
+    options->ReplaceTinyPivot = opt0.ReplaceTinyPivot;
+    options->IterRefine = opt0.IterRefine;
+
+    if (B0) SUPERLU_FREE(B0);
+    if (perm_r0) SUPERLU_FREE(perm_r0);
+    if (perm_c0) SUPERLU_FREE(perm_c0);
+}
+#endif /* SLU_MI300A */

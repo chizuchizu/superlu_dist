@@ -26,6 +26,10 @@ at the top-level directory.
 #include <math.h>
 #include "superlu_ddefs.h"
 
+/* Refinement also stops at this backward error. 0 = refine to machine precision.
+   pdgssvx3d() sets it when it only checks an answer the user did not ask to refine. */
+double drefine_stop = 0.0;
+
 /*! \brief
  *
  * <pre>
@@ -234,7 +238,7 @@ pdgsrfs(superlu_dist_options_t *options, int_t n,
 	    if ( !iam )
 		printf("(%2d) .. Step " IFMT ": berr[j] = %e\n", iam, count, berr[j]);
 #endif
-	    if ( berr[j] > eps && berr[j] * 2 <= lstres && count < ITMAX ) {
+	    if ( berr[j] > SUPERLU_MAX(eps, drefine_stop) && berr[j] * 2 <= lstres && count < ITMAX ) {
 		/* Compute new dx: solve A*dx = R for the correction.
 		   SLU_GMRES uses a left-preconditioned GMRES inner solve
 		   (preconditioner = the LU factors); otherwise a single
@@ -495,7 +499,7 @@ if (!grid3d->zscp.Iam){
 	    if ( !grid3d->iam )
 		printf("(%2d) .. Step " IFMT ": berr[j] = %e\n", iam, count, berr[j]);
 #endif
-	    if ( berr[j] > eps && berr[j] * 2 <= lstres && count < ITMAX ) {
+	    if ( berr[j] > SUPERLU_MAX(eps, drefine_stop) && berr[j] * 2 <= lstres && count < ITMAX ) {
 		/* Compute new dx: solve A*dx = R for the correction.
 		   SLU_GMRES uses a left-preconditioned GMRES inner solve
 		   (preconditioner = the LU factors, applied by pdgstrs3d);
