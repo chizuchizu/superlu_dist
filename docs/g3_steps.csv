@@ -1,0 +1,5 @@
+step,runs,median_s,min_s,max_s,note
+"upstream GPU, default",5,44.91,44.68,46.31,"older measurement (job 64455, 2026-12-17); upstream 9.3.0 with a HIP build fix, MMD ordering for the first three"
+"+ shared memory, no copies",5,31.23,31.15,31.37,"older measurement (job 64455, 2026-12-17); upstream 9.3.0 with a HIP build fix, MMD ordering for the first three"
++ small work on the CPU,5,19.68,19.68,19.71,"older measurement (job 64455, 2026-12-17); upstream 9.3.0 with a HIP build fix, MMD ordering for the first three"
+"+ all other changes, mt-Metis",5,2.38,2.33,2.42,"older measurement (job 64455, 2026-12-17); upstream 9.3.0 with a HIP build fix, MMD ordering for the first three"

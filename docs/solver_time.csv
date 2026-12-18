@@ -1,0 +1,42 @@
+matrix,version,setup,ordering,runs,median_s,min_s,max_s,max_backward_error
+CoupCons3D,"upstream, fastest setup",upstream CPU-only build,METIS,3,14.133,14.102,14.194,8.7e-15
+CoupCons3D,previous commit,mi300a_env.sh,mt-Metis,5,2.737,2.718,2.759,6.4e-15
+CoupCons3D,this branch,mi300a_env.sh,mt-Metis,5,2.518,2.459,2.704,5.4e-15
+G3_circuit,"upstream, fastest setup",upstream CPU-only build,MMD,3,23.718,23.511,23.783,4.0e-15
+G3_circuit,previous commit,mi300a_env.sh,mt-Metis,5,2.45,2.403,2.476,2.4e-15
+G3_circuit,this branch,mi300a_env.sh,mt-Metis,5,2.216,2.177,2.259,1.7e-15
+Serena,"upstream, fastest setup","upstream GPU build, tuned (relax 120, look-ahead 2)",METIS,3,108.277,108.111,108.59,1.0e-14
+Serena,previous commit,mi300a_env.sh,mt-Metis,5,19.28,18.366,20.406,6.5e-15
+Serena,this branch,mi300a_env.sh,mt-Metis,5,16.361,15.715,18.023,5.3e-15
+apache2,"upstream, fastest setup",upstream CPU-only build,MMD,3,14.803,14.665,15.238,9.4e-16
+apache2,previous commit,mi300a_env.sh,mt-Metis,5,2.118,2.101,2.153,4.4e-15
+apache2,this branch,mi300a_env.sh,mt-Metis,5,1.928,1.912,1.971,7.7e-15
+audikw_1,"upstream, fastest setup","upstream GPU build, tuned (relax 120, look-ahead 2)",METIS,3,59.999,59.943,60.087,4.6e-15
+audikw_1,previous commit,mi300a_env.sh,mt-Metis,5,9.364,9.239,9.649,9.4e-15
+audikw_1,this branch,mi300a_env.sh,mt-Metis,5,6.593,6.408,6.765,9.3e-15
+bbmat,this branch,mi300a_env.sh,mt-Metis,5,1.341,1.279,1.805,5.8e-16
+bbmat,"upstream, fastest setup","upstream GPU build, tuned (relax 120, look-ahead 2), ReplaceTinyPivot, refinement -i 2",METIS,3,3.58,3.579,3.746,5.8e-16
+bbmat,previous commit,mi300a_env.sh,mt-Metis,5,8.581,7.24,9.33,9.3e-15
+boneS10,"upstream, fastest setup",upstream CPU-only build,METIS,3,24.405,24.19,24.437,4.6e-15
+boneS10,previous commit,mi300a_env.sh,mt-Metis,5,4.292,4.239,4.375,4.3e-15
+boneS10,this branch,mi300a_env.sh,mt-Metis,5,3.317,3.277,3.438,2.9e-15
+inline_1,"upstream, fastest setup",upstream CPU-only build,METIS,3,15.104,15.037,15.147,1.7e-15
+inline_1,previous commit,mi300a_env.sh,mt-Metis,5,3.209,3.154,3.229,2.6e-15
+inline_1,this branch,mi300a_env.sh,mt-Metis,5,2.663,2.551,2.71,1.8e-15
+ldoor,"upstream, fastest setup",upstream CPU-only build,MMD,3,15.758,15.651,15.865,8.4e-16
+ldoor,previous commit,mi300a_env.sh,mt-Metis,5,3.242,3.231,3.279,8.0e-15
+ldoor,this branch,mi300a_env.sh,mt-Metis,5,2.489,2.479,2.566,9.3e-15
+offshore,"upstream, fastest setup",upstream CPU-only build,METIS,3,7.732,7.66,7.776,1.1e-15
+offshore,previous commit,mi300a_env.sh,mt-Metis,5,1.678,1.672,1.716,1.0e-15
+offshore,this branch,mi300a_env.sh,mt-Metis,5,1.512,1.489,1.55,1.0e-15
+poisson2d_1000,"upstream, fastest setup","upstream GPU build, GPU off",MMD,3,5.31,5.239,5.335,1.2e-15
+poisson2d_1000,previous commit,mi300a_env.sh,mt-Metis,5,1.571,1.554,1.619,9.8e-16
+poisson2d_1000,this branch,mi300a_env.sh,mt-Metis,5,1.424,1.385,1.451,1.1e-15
+poisson3d_50,"upstream, fastest setup",upstream CPU-only build,MMD,3,4.151,4.091,4.199,1.1e-15
+poisson3d_50,previous commit,mi300a_env.sh,mt-Metis,5,1.304,1.294,1.362,9.0e-16
+poisson3d_50,this branch,mi300a_env.sh,mt-Metis,5,1.225,1.197,1.283,9.7e-16
+torso3,previous commit,mi300a_env.sh,mt-Metis,5,1.928,1.898,1.965,8.4e-15
+torso3,this branch,mi300a_env.sh,mt-Metis,5,1.747,1.733,1.768,7.5e-15
+twotone,this branch,mi300a_env.sh,mt-Metis,5,1.785,1.675,1.839,3.2e-15
+twotone,"upstream, fastest setup","upstream GPU build, tuned (relax 120, look-ahead 2), refinement -i 2",METIS,3,5.16,5.143,5.179,1.6e-15
+twotone,previous commit,mi300a_env.sh,mt-Metis,5,5.97,5.251,7.506,8.7e-15
