@@ -13,6 +13,12 @@ at the top-level directory.
 
 
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#include <pthread.h>
+#include <limits.h>
 #include "slu_leaf_pipe.h"
 #include "slu_parallel.h"
 #ifdef GPU_ACC
@@ -1375,6 +1381,73 @@ float pddistribute3d(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 #endif
 
 
+/* SLU_IDLE_SOLVE: the block rows of U are walked by a few plain threads. This runs beside the
+   factorization, so it does not use the OpenMP team. Every block adds its nonzeros to its column in
+   the same walk, and each column is sorted by row at the end, which gives the sequential result. */
+typedef struct {
+    int_t **index, *xsup, *count, *fill, *unnz, **valptr, n, next;
+    Ucb_indptr_t **indptr;
+    gridinfo_t *grid;
+    int pass;
+} ucb_job;
+
+static void *ucb_walk(void *arg)
+{
+    ucb_job *w = (ucb_job *) arg;
+    gridinfo_t *grid = w->grid;
+    const int_t *xsup = w->xsup;
+    const int myrow = MYROW(grid->iam, grid);
+    const int_t chunk = 256;
+    for (;;) {
+	int_t first = __atomic_fetch_add(&w->next, chunk, __ATOMIC_RELAXED);
+	if (first >= w->n) return NULL;
+	for (int_t q = first; q < SUPERLU_MIN(first + chunk, w->n); ++q) {
+	    if (w->pass == 2) { /* block column q: put the blocks into row order */
+		Ucb_indptr_t *p = w->indptr[q];
+		int_t *v = w->valptr[q];
+		for (int_t i = 1; i < w->count[q]; ++i) {
+		    Ucb_indptr_t pi = p[i];
+		    int_t vi = v[i], j = i;
+		    for (; j > 0 && p[j-1].lbnum > pi.lbnum; --j) { p[j] = p[j-1]; v[j] = v[j-1]; }
+		    p[j] = pi; v[j] = vi;
+		}
+		continue;
+	    }
+	    int_t *u = w->index[q];
+	    if (!u) continue;
+	    int_t end = FstBlockC( q * grid->nprow + myrow + 1 );
+	    for (int_t b = 0, i = BR_HEADER, j = 0; b < u[0]; ++b) {
+		int_t k = u[i], c = LBj( k, grid ), width = SuperSize( k );
+		if (w->pass == 0) __atomic_fetch_add(&w->count[c], 1, __ATOMIC_RELAXED);
+		else {
+		    int_t at = __atomic_fetch_add(&w->fill[c], 1, __ATOMIC_RELAXED), nz = 0;
+		    w->indptr[c][at].lbnum = q;
+		    w->indptr[c][at].indpos = i;
+		    w->valptr[c][at] = j;
+		    for (int_t jj = 0; jj < width; ++jj) {
+			int_t fnz = u[i + UB_DESCRIPTOR + jj];
+			if (fnz < end) nz += end - fnz;
+		    }
+		    __atomic_fetch_add(&w->unnz[c], nz, __ATOMIC_RELAXED);
+		    j += u[i+1];
+		}
+		i += UB_DESCRIPTOR + width;
+	    }
+	}
+    }
+}
+
+static void ucb_run(ucb_job *w, int pass, int_t n)
+{
+    enum { NT = 8 };
+    pthread_t th[NT];
+    int nt = 0;
+    w->pass = pass; w->n = n; w->next = 0;
+    while (nt < NT - 1 && pthread_create(&th[nt], NULL, ucb_walk, w) == 0) ++nt;
+    ucb_walk(w);
+    while (nt) pthread_join(th[--nt], NULL);
+}
+
 /* The numerical factorizer only consumes the row-oriented U and column-
    oriented L panels. U column links and solve trees can be built independently
    once those panels are final. Share the exact indexing code with normal DIST. */
@@ -1408,7 +1481,11 @@ static float build_ucb(dLUstruct_t *LUstruct, int_t nsupers, gridinfo_t *grid, i
 
 	/* Count number of row blocks in a block column.
 	   One pass of the skeleton graph of U. */
-	for (lk = 0; lk < nlb; ++lk) {
+	/* The calling thread of the normal path is bound to one core and has the OpenMP team (UCB, below). */
+	const int idle = slu_idle_on("SLU_IDLE_SOLVE") && worker;
+	ucb_job job = { Ufstnz_br_ptr, xsup, Urbs, Urbs1, Unnz, Ucb_valptr, 0, 0, Ucb_indptr, grid, 0 };
+	if ( idle ) ucb_run(&job, 0, nlb);
+	else for (lk = 0; lk < nlb; ++lk) {
 		usub1 = Ufstnz_br_ptr[lk];
 		// YL: no need to supernode mask here ????
 		if ( usub1 ) { /* Not an empty block row. */
@@ -1438,7 +1515,11 @@ static float build_ucb(dLUstruct_t *LUstruct, int_t nsupers, gridinfo_t *grid, i
 			Ucb_indptr[lb]=NULL;
 		}
 	}
-	for (lk = 0; lk < nlb; ++lk) { /* For each block row. */
+	if ( idle ) {
+		for (lb = 0; lb < nub; ++lb) Unnz[lb] = 0;
+		ucb_run(&job, 1, nlb);
+		ucb_run(&job, 2, nub);
+	} else for (lk = 0; lk < nlb; ++lk) { /* For each block row. */
 		usub1 = Ufstnz_br_ptr[lk];
 		// printf("ID %5d lk %5d usub1 %10d\n",superGridMap[0],lk, usub1);
 		// YL: no need to add supernode mask here ????
@@ -1463,7 +1544,8 @@ static float build_ucb(dLUstruct_t *LUstruct, int_t nsupers, gridinfo_t *grid, i
 
 
 /* Count the nnzs per block column */
-	if (!worker && slu_threads_on("UCB")) {   /* independent per block column */
+	if (idle) { /* counted above */
+	} else if (!worker && slu_threads_on("UCB")) {   /* independent per block column */
 #pragma omp parallel for schedule(dynamic, 256)
 	    for (int_t lb2 = 0; lb2 < nub; ++lb2) {
 		int_t k2 = lb2 * grid->npcol + mycol, kn2 = k2 < nsupers ? SuperSize( k2 ) : 0, c2 = 0;
@@ -2106,7 +2188,31 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
         }
 #endif
 	/* Set up the initial pointers for each block row in U. */
+	int idle_heap = 0;
 	nrbu = CEILING( nsupers, grid->nprow );/* Number of local block rows */
+#if defined(__GLIBC__)
+	if ( slu_idle_on("SLU_IDLE_UHEAP") ) {
+	    /* malloc() writes a header next to every block, so the loop below makes one thread
+	       zero almost every page of U. Take the memory once, touch it with all threads and
+	       give it back to the heap, which must not be trimmed until the loop has used it. */
+	    size_t need = 0, page = (size_t) 1 << 12;
+	    for (lb = 0; lb < nrbu; ++lb)
+		if ( Urb_length[lb] )
+		    need += Urb_length[lb]*dword + (Urb_fstnz[lb] + BR_HEADER + Ucbs[lb]*UB_DESCRIPTOR + 1)*iword + 64;
+	    char *heap = need ? malloc(need) : NULL;
+	    if ( heap && (((size_t *) heap)[-1] & 2) ) { /* mmap()ed: free() returns it to the system, nothing to gain */
+		free(heap);
+		heap = NULL;
+	    }
+	    if ( heap ) {
+		mallopt(M_TRIM_THRESHOLD, -1);
+#pragma omp parallel for schedule(static)
+		for (size_t p = 0; p < need; p += page) heap[p] = 0;
+		free(heap);
+	    }
+	    idle_heap = heap != NULL;
+	}
+#endif
 	for (lb = 0; lb < nrbu; ++lb) {
 		ib = myrow+lb*grid->nprow;  /* not sure */
 	    len = Urb_length[lb];
@@ -2147,6 +2253,14 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	} /* for lb ... */
 
 	SUPERLU_FREE(Ucbs);
+#if defined(__GLIBC__)
+	if ( idle_heap ) { /* back to the user's threshold (mallopt() takes an int), or to the default of glibc */
+	    const char *e = getenv("GLIBC_TUNABLES");
+	    e = e ? strstr(e, "glibc.malloc.trim_threshold=") : NULL;
+	    unsigned long long trim = e ? strtoull(strchr(e, '=') + 1, NULL, 0) : 128 * 1024;
+	    mallopt(M_TRIM_THRESHOLD, trim < INT_MAX ? (int) trim : INT_MAX);
+	}
+#endif
 
 #if ( PROFlevel>=1 )
 	t = SuperLU_timer_() - t;

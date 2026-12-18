@@ -25,6 +25,7 @@ at the top-level directory.
  */
 
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
 
 #ifdef GPU_ACC
 /* A device buffer of at least `bytes`, kept in (*buf, *cap) across solves and
@@ -595,6 +596,11 @@ void dGatherNRformat_loc3d_allgrid
 		A2d->rowptr = intMalloc_dist((row_disp[grid3d->npdep] + 1));
 		A2d->rowptr[0] = 0;
 
+	if (grid3d->npdep == 1 && slu_idle_on("SLU_IDLE_LOOPS")) { /* one layer: plain copies */
+	    slu_idle_copy(A2d->nzval, A->nzval, A->nnz_loc * sizeof(double));
+	    slu_idle_copy(A2d->colind, A->colind, A->nnz_loc * sizeof(int_t));
+	    slu_idle_copy(&A2d->rowptr[1], &A->rowptr[1], A->m_loc * sizeof(int_t));
+	} else {
 	MPI_Allgatherv(A->nzval, A->nnz_loc, MPI_DOUBLE, A2d->nzval,
 		    nnz_counts_int, nnz_disp,
 		    MPI_DOUBLE, grid3d->zscp.comm);
@@ -604,6 +610,7 @@ void dGatherNRformat_loc3d_allgrid
 	MPI_Allgatherv(&A->rowptr[1], A->m_loc, mpi_int_t, &A2d->rowptr[1],
 		    row_counts_int, row_disp,
 		    mpi_int_t, grid3d->zscp.comm);
+	}
 
 	for (int i = 0; i < grid3d->npdep; i++)
 		{

@@ -32,6 +32,8 @@ at the top-level directory.
 */
 
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
+extern int slu_mc64_start(int, NCformat *, const double *, const double *);
 #include "slu_leaf_pipe.h"
 #include <math.h>
 //#include "TRF3dV100/superlu_summit.h"
@@ -844,6 +846,8 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
        B is then aliased to B2d for the following 2D solve;
     */
     double tph_in = SuperLU_timer_();
+    int early_perm_c = 0;       /* SLU_IDLE_MC64: the ordering is already known */
+    double early_time = 0;
 #ifdef SLU_MI300A
     /* Start the rocBLAS warm-up thread (SLU_LVL_FIX=1), so that the cost of the first calls
        overlaps the symbolic factorization and the distribution. It must not run during the
@@ -1003,10 +1007,26 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 	    /* ------------------------------------------------------------
 	       Find the row permutation for A.
 	       ------------------------------------------------------------ */
+	    int early_order = 0;
+#ifdef SLU_MI300A
+	    if (slu_idle_on("SLU_IDLE_MC64") && Fact == DOFACT && parSymbFact == NO && GA.Store &&
+		options->RowPerm == LargeDiag_MC64 && options->ColPerm == METIS_AT_PLUS_A &&
+		getenv("SLU_MTMETIS_LIB") && grid3d->nprow * grid3d->npcol * grid3d->npdep == 1 &&
+		(early_order = slu_mc64_start(n, GAstore, rowequ ? R : NULL, colequ ? C : NULL))) {
+		double t_ = SuperLU_timer_();
+		get_perm_c_dist(iam, options->ColPerm, &GA, perm_c);
+		early_time = SuperLU_timer_() - t_;
+	    }
+#endif
 	    dperform_row_permutation(options, Fact, ScalePermstruct, LUstruct,
 				m, n, grid, A, &GA, stat, job, Equil,
 				&rowequ, &colequ, &iinfo);
 
+	    if (early_order) {
+		early_perm_c = 1;
+		for (i = 0; i < n; ++i) if (perm_r[i] != i) { early_perm_c = 0; break; }
+		if (!iam) printf("MC64 during the ordering: ordering %.4f s, %s\n", early_time, early_perm_c ? "kept" : "repeated");
+	    }
 	} /* end if (!factored) */
 
 	/* Compute norm(A), which will be used to adjust small diagonal. */
@@ -1103,7 +1123,7 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 		       enabled. Compute it once on process 0 and broadcast,
 		       instead of relying on every process to redundantly
 		       recompute the identical answer. */
-		    if (!iam) get_perm_c_dist(iam, permc_spec, &GA, perm_c);
+		    if (!iam && !early_perm_c) get_perm_c_dist(iam, permc_spec, &GA, perm_c);
 		    MPI_Bcast(perm_c, n, MPI_INT, 0, grid->comm);
 		}
 	    }
@@ -1345,6 +1365,10 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 		dLUValSubBuf_t *LUvsb = SUPERLU_MALLOC(sizeof(dLUValSubBuf_t));
 		dLluBufInit(LUvsb, LUstruct);
 		trf3Dpartition->LUvsb = LUvsb;
+		/* Only the old C factorization reads this schedule (SLU_IDLE_IPERM=1: build it there, on demand). */
+		if (slu_idle_on("SLU_IDLE_IPERM") && gpu3dVersion == 1 && options->batchCount == 0)
+		    trf3Dpartition->iperm_c_supno = NULL;
+		else
 		trf3Dpartition->iperm_c_supno = create_iperm_c_supno(nsupers, n, options, LUstruct->Glu_persist, LUstruct->etree, LUstruct->Llu->Lrowind_bc_ptr, LUstruct->Llu->Ufstnz_br_ptr, grid3d);
 	    }
 
@@ -1510,6 +1534,8 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 		} else /* gpu3dVersion==0, this is the old C code, with less GPU offload */
 #endif /* matching ifdef GPU_ACC */
 		{
+		    if (!trf3Dpartition->iperm_c_supno)
+			trf3Dpartition->iperm_c_supno = create_iperm_c_supno(nsupers, n, options, LUstruct->Glu_persist, LUstruct->etree, LUstruct->Llu->Lrowind_bc_ptr, LUstruct->Llu->Ufstnz_br_ptr, grid3d);
   		    pdgstrf3d(options, m, n, anorm, trf3Dpartition, SCT, LUstruct,
 				  grid3d, stat, info);
 

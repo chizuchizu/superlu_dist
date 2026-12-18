@@ -22,6 +22,7 @@ at the top-level directory.
 
 #include <math.h>
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
 
 void pdgsmv_init
 (
@@ -73,6 +74,7 @@ void pdgsmv_init
     if ( !(extern_start = intMalloc_dist(m_loc)) )
         ABORT("Malloc fails for extern_start[]");
     for (i = 0; i < m_loc; ++i) extern_start[i] = rowptr[i];
+    const int idle = procs == 1 && slu_idle_on("SLU_IDLE_LOOPS");
 
     /* ------------------------------------------------------------
        COUNT THE NUMBER OF X ENTRIES TO BE SENT TO EACH PROCESS.
@@ -84,6 +86,9 @@ void pdgsmv_init
     if ( !(spa = intCalloc_dist(n)) ) /* Aid in global to local translation */
         ABORT("Malloc fails for spa[]");
     for (p = 0; p < procs; ++p) SendCounts[p] = 0;
+    if (idle) /* every column is local: nothing is swapped, only the pointers move */
+	for (i = 0; i < m_loc; ++i) extern_start[i] = rowptr[i+1];
+    else
     for (i = 0; i < m_loc; ++i) { /* Loop through each row */
         k = extern_start[i];
         for (j = rowptr[i]; j < rowptr[i+1]; ++j) {/* Each nonzero in row i */
@@ -128,6 +133,7 @@ void pdgsmv_init
 
     /* Build SPA to aid global to local translation. */
     for (i = 0; i < n; ++i) spa[i] = SLU_EMPTY;
+    if (!idle)
     for (i = 0; i < m_loc; ++i) { /* Loop through each row of A */
         for (j = rowptr[i]; j < rowptr[i+1]; ++j) {
 	    jcol = colind[j];
@@ -149,6 +155,10 @@ void pdgsmv_init
        TRANSFORM THE COLUMN INDICES OF MATRIX A INTO LOCAL INDICES.
        THIS ACCOUNTS FOR THE THIRD PASS OF ACCESSING MATRIX A.
        ------------------------------------------------------------*/
+    if (idle) {
+#pragma omp parallel for schedule(static)
+	for (int_t p = 0; p < rowptr[m_loc]; ++p) colind[p] -= fst_row;
+    } else
     for (i = 0; i < m_loc; ++i) {
         for (j = rowptr[i]; j < rowptr[i+1]; ++j) {
 	    jcol = colind[j];
@@ -275,6 +285,7 @@ pdgsmv
     rowptr = Astore->rowptr;
     nzval = (double *) Astore->nzval;
     extern_start = gsmv_comm->extern_start;
+    const int idle = slu_idle_on("SLU_IDLE_LOOPS");
     ind_torecv = gsmv_comm->ind_torecv;
     ptr_ind_tosend = gsmv_comm->ptr_ind_tosend;
     ptr_ind_torecv = gsmv_comm->ptr_ind_torecv;
@@ -317,6 +328,7 @@ pdgsmv
        ------------------------------------------------------------*/
     if ( abs ) { /* Perform abs(A)*abs(x) */
         /* Multiply the local part. */
+#pragma omp parallel for schedule(static) private(j, jcol) if (idle)
         for (i = 0; i < m_loc; ++i) { /* Loop through each row */
 	    ax[i] = 0.0;
 	    for (j = rowptr[i]; j < extern_start[i]; ++j) {
@@ -331,6 +343,7 @@ pdgsmv
         }
 
         /* Multiply the external part. */
+#pragma omp parallel for schedule(static) private(j, jcol) if (idle)
         for (i = 0; i < m_loc; ++i) { /* Loop through each row */
 	    for (j = extern_start[i]; j < rowptr[i+1]; ++j) {
 	        jcol = colind[j];
@@ -339,6 +352,7 @@ pdgsmv
 	}
     } else {
         /* Multiply the local part. */
+#pragma omp parallel for schedule(static) private(j, jcol) if (idle)
         for (i = 0; i < m_loc; ++i) { /* Loop through each row */
 	    ax[i] = zero;
 	    for (j = rowptr[i]; j < extern_start[i]; ++j) {
@@ -353,6 +367,7 @@ pdgsmv
         }
 
         /* Multiply the external part. */
+#pragma omp parallel for schedule(static) private(j, jcol) if (idle)
         for (i = 0; i < m_loc; ++i) { /* Loop through each row */
 	    for (j = extern_start[i]; j < rowptr[i+1]; ++j) {
 	        jcol = colind[j];

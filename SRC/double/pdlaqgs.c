@@ -20,6 +20,7 @@ at the top-level directory.
  */
 #include <math.h>
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
 
 /*! \brief
 
@@ -134,6 +135,14 @@ pdlaqgs(SuperMatrix *A, double *r, double *c,
 	*(unsigned char *)equed = 'R';
     } else {
 	/* Both row and column scaling */
+	if (slu_idle_on("SLU_IDLE_LOOPS")) {
+#pragma omp parallel for schedule(static)
+	    for (int_t q = 0; q < m_loc; ++q)
+		for (int_t p = Astore->rowptr[q]; p < Astore->rowptr[q+1]; ++p)
+		    Aval[p] = Aval[p] * r[Astore->fst_row + q] * c[Astore->colind[p]];
+	    *(unsigned char *)equed = 'B';
+	    return;
+	}
 	irow = Astore->fst_row;
 	for (i = 0; i < m_loc; ++i) {
 	    for (j = Astore->rowptr[i]; j < Astore->rowptr[i+1]; ++j) {

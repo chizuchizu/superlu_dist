@@ -19,6 +19,7 @@ at the top-level directory.
  */
 #include <math.h>
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
 
 /*! \brief
 
@@ -122,6 +123,8 @@ pdgsequ(SuperMatrix *A, double *r, double *c, double *rowcnd,
     Astore = A->Store;
     Aval = Astore->nzval;
     m_loc = Astore->m_loc;
+    const int idle = slu_idle_on("SLU_IDLE_LOOPS");
+    const int_t fst = Astore->fst_row, *rp = Astore->rowptr, *ci = Astore->colind;
 
     /* Get machine constants. */
     smlnum = dmach_dist("S");
@@ -131,8 +134,14 @@ pdgsequ(SuperMatrix *A, double *r, double *c, double *rowcnd,
     for (i = 0; i < A->nrow; ++i) r[i] = 0.;
 
     /* Find the maximum element in each row. */
+    if (idle) {
+#pragma omp parallel for schedule(static)
+	for (int_t q = 0; q < m_loc; ++q)
+	    for (int_t p = rp[q]; p < rp[q+1]; ++p)
+		r[fst+q] = SUPERLU_MAX( r[fst+q], fabs(Aval[p]) );
+    }
     irow = Astore->fst_row;
-    for (i = 0; i < m_loc; ++i) {
+    if (!idle) for (i = 0; i < m_loc; ++i) {
 	for (j = Astore->rowptr[i]; j < Astore->rowptr[i+1]; ++j)
 	    r[irow] = SUPERLU_MAX( r[irow], fabs(Aval[j]) );
 	++irow;
@@ -176,8 +185,14 @@ pdgsequ(SuperMatrix *A, double *r, double *c, double *rowcnd,
 
     /* Find the maximum element in each column, assuming the row
        scalings computed above. */
+    if (idle) {
+#pragma omp parallel for schedule(static)
+	for (int_t q = 0; q < m_loc; ++q)
+	    for (int_t p = rp[q]; p < rp[q+1]; ++p)
+		slu_idle_max(&c[ci[p]], fabs(Aval[p]) * r[fst+q]);
+    }
     irow = Astore->fst_row;
-    for (i = 0; i < m_loc; ++i) {
+    if (!idle) for (i = 0; i < m_loc; ++i) {
         for (j = Astore->rowptr[i]; j < Astore->rowptr[i+1]; ++j) {
 	    jcol = Astore->colind[j];
 	    c[jcol] = SUPERLU_MAX( c[jcol], fabs(Aval[j]) * r[irow] );

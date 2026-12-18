@@ -16,9 +16,19 @@ at the top-level directory.
  */
 
 
+#ifdef SLU_MI300A
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#endif
 #include <stdlib.h>  // For NULL
 #include <mpi.h>
 #include "superlu_ddefs.h"
+#include "slu_idle.h"
+#ifdef SLU_MI300A
+#include <pthread.h>
+#include <sched.h>
+#endif
 
 #undef LOG_FUNC_ENTER
 #define LOG_FUNC_ENTER() printf("\033[1;32mEntering function %s at %s:%d\033[0m\n", __func__, __FILE__, __LINE__)
@@ -228,6 +238,73 @@ void dscaleMatrixDiagonally(fact_t Fact, dScalePermstruct_t *ScalePermstruct,
 #endif
 }
 
+#ifdef SLU_MI300A
+/* SLU_IDLE_MC64=1 (one process): MC64 runs on one thread while the others compute the column
+   ordering. The ordering only depends on the pattern of A after the row permutation, so it
+   is valid if MC64 returns the identity; otherwise the caller computes it again. */
+static struct {
+    pthread_t th;
+    int on, n, iinfo, *perm;
+    int_t nnz, *colptr, *rowind;
+    double *a, *u, *v;
+} mc64;
+
+static void *mc64_run(void *unused)
+{
+    (void) unused;
+    cpu_set_t all;   /* the caller is bound to one core */
+    CPU_ZERO(&all);
+    for (int i = 0; i < CPU_SETSIZE; ++i) CPU_SET(i, &all);
+    pthread_setaffinity_np(pthread_self(), sizeof(all), &all);
+    mc64.iinfo = dldperm_dist(5, mc64.n, mc64.nnz, mc64.colptr, mc64.rowind, mc64.a, mc64.perm, mc64.u, mc64.v);
+    return NULL;
+}
+
+/* MC64 maximizes the product of the diagonal. The identity is a best choice if |a_ij| <= sqrt(|a_ii a_jj|) for
+   all i, j, because every cycle of another permutation then has a product that is not larger. This holds for
+   every symmetric positive definite matrix. G = diag(R) A diag(C), so the scaling is taken out again. */
+static int mc64_identity(int n, NCformat *G, const double *R, const double *C)
+{
+    const int_t *colptr = G->colptr, *rowind = G->rowind;
+    const double *a = (const double *) G->nzval;
+    double *row = doubleMalloc_dist(n), *col = doubleMalloc_dist(n);
+    int ok = row && col;
+    if (ok) {
+#pragma omp parallel for schedule(static) reduction(&&:ok)
+	for (int j = 0; j < n; ++j) {
+	    double d = 0, s = sqrt((R ? R[j] : 1.) / (C ? C[j] : 1.));
+	    for (int_t p = colptr[j]; p < colptr[j+1]; ++p) if (rowind[p] == j) d = fabs(a[p]);
+	    row[j] = sqrt(d) * s * (1 + 1e-14);
+	    col[j] = sqrt(d) / s;
+	    ok = ok && d > 0;
+	}
+    }
+    if (ok) {
+#pragma omp parallel for schedule(static) reduction(&&:ok)
+	for (int j = 0; j < n; ++j)
+	    for (int_t p = colptr[j]; ok && p < colptr[j+1]; ++p)
+		ok = rowind[p] == j || fabs(a[p]) <= row[rowind[p]] * col[j];
+    }
+    SUPERLU_FREE(row); SUPERLU_FREE(col);
+    return ok;
+}
+
+/* dldperm_dist() changes the index arrays while it runs, so it gets a copy. */
+int slu_mc64_start(int n, NCformat *G, const double *R, const double *C)
+{
+    if (!mc64_identity(n, G, R, C)) return 0;
+    mc64.n = n; mc64.nnz = G->nnz; mc64.a = (double *) G->nzval;
+    mc64.colptr = intMalloc_dist(n + 1); mc64.rowind = intMalloc_dist(G->nnz);
+    mc64.perm = int32Malloc_dist(n); mc64.u = doubleMalloc_dist(n); mc64.v = doubleMalloc_dist(n);
+    if (!mc64.colptr || !mc64.rowind || !mc64.perm || !mc64.u || !mc64.v) ABORT("Malloc fails for MC64");
+    slu_idle_copy(mc64.colptr, G->colptr, (n + 1) * sizeof(int_t));
+    slu_idle_copy(mc64.rowind, G->rowind, G->nnz * sizeof(int_t));
+    mc64.on = pthread_create(&mc64.th, NULL, mc64_run, NULL) == 0;
+    if (!mc64.on) { SUPERLU_FREE(mc64.colptr); SUPERLU_FREE(mc64.rowind); SUPERLU_FREE(mc64.perm); SUPERLU_FREE(mc64.u); SUPERLU_FREE(mc64.v); }
+    return mc64.on;
+}
+#endif /* SLU_MI300A */
+
 /**
  * Finds row permutations using the MC64 algorithm in a distributed manner.
  *
@@ -269,6 +346,18 @@ void dfindRowPerm_MC64(gridinfo_t* grid, int_t job,
     int root = 0;
 
     // If the current node is the root node, perform the permutation computation
+#ifdef SLU_MI300A
+    if (grid->iam == root && mc64.on) {
+        pthread_join(mc64.th, NULL);
+        mc64.on = 0;
+        *iinfo = mc64.iinfo;
+        memcpy(perm_r, mc64.perm, n * sizeof(int));
+        memcpy(R1, mc64.u, n * sizeof(double));
+        memcpy(C1, mc64.v, n * sizeof(double));
+        SUPERLU_FREE(mc64.colptr); SUPERLU_FREE(mc64.rowind); SUPERLU_FREE(mc64.perm);
+        SUPERLU_FREE(mc64.u); SUPERLU_FREE(mc64.v);
+    } else
+#endif
     if (grid->iam == root) {
         *iinfo = dldperm_dist(job, m, nnz, colptr, rowind, a_GA, perm_r, R1, C1);
     }
@@ -316,15 +405,18 @@ void dscale_distributed_matrix(int rowequ, int colequ, int_t m, int_t n,
     #if ( DEBUGlevel>=1 )
     LOG_FUNC_ENTER();
     #endif
+    const int idle = slu_idle_on("SLU_IDLE_LOOPS");
     // Scale the row and column factors
+#pragma omp parallel for schedule(static) if (idle)
     for (int i = 0; i < n; ++i) {
         R1[i] = exp(R1[i]);
         C1[i] = exp(C1[i]);
     }
 
     // Scale the elements of the matrix
-    int rowIndex = fst_row;
+#pragma omp parallel for schedule(static) if (idle)
     for (int j = 0; j < m_loc; ++j) {
+        const int_t rowIndex = fst_row + j;
         for (int i = rowptr[j]; i < rowptr[j + 1]; ++i) {
             int columnIndex = colind[i];
             a[i] *= R1[rowIndex] * C1[columnIndex];
@@ -345,14 +437,15 @@ void dscale_distributed_matrix(int rowequ, int colequ, int_t m, int_t n,
 #endif
 #endif
         }
-        ++rowIndex;
     }
 
     // Scale the row factors
+#pragma omp parallel for schedule(static) if (idle)
     for (int i = 0; i < m; ++i)
         R[i] = (rowequ) ? R[i] * R1[i] : R1[i];
 
     // Scale the column factors
+#pragma omp parallel for schedule(static) if (idle)
     for (int i = 0; i < n; ++i)
         C[i] = (colequ) ? C[i] * C1[i] : C1[i];
 }
@@ -375,6 +468,8 @@ void dpermute_global_A(int_t m, int_t n, int_t *colptr, int_t *rowind, int *perm
     }
 
     // Iterate through each column
+    const int idle = slu_idle_on("SLU_IDLE_LOOPS");
+#pragma omp parallel for schedule(static) if (idle)
     for (int_t j = 0; j < n; ++j) {
         // For each column, iterate through its non-zero elements
         for (int_t i = colptr[j]; i < colptr[j + 1]; ++i) {

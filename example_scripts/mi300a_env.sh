@@ -48,6 +48,11 @@ export SLU_SYM_FRONT_MAXCOL=${SLU_SYM_FRONT_MAXCOL:-1024}  # not used if a colum
 # thread. 0 = one workgroup per block, as in upstream.
 export SLU_SCAT_S=${SLU_SCAT_S:-8}
 
+# --- serial steps before and after the factorization ----------------------------
+# On by default. Threads for the steps that still ran on one thread (slu_idle.h lists them).
+# SLU_IDLE=0 turns all of them off, SLU_IDLE_<NAME>=0 one of them.
+export SLU_IDLE=${SLU_IDLE:-1}
+
 # --- answer check -----------------------------------------------------------------
 # On by default. 0 switches off the check of the answer and the automatic second factorization.
 export SLU_SAFE=${SLU_SAFE:-1}
