@@ -47,6 +47,10 @@ export SLU_SYM_FRONT_MAXCOL=${SLU_SYM_FRONT_MAXCOL:-1024}  # not used if a colum
 # On by default. The GPU scatter of a block is split into workgroups of this many columns per
 # thread. 0 = one workgroup per block, as in upstream.
 export SLU_SCAT_S=${SLU_SCAT_S:-8}
+# On by default. A supernode whose batched Schur update has more than about this much work
+# (block pairs plus their multiply-adds / 16384) is divided over several workgroups.
+# 0 = one workgroup per supernode.
+export SLU_LVL_SPLIT=${SLU_LVL_SPLIT:-64}
 
 # --- serial steps before and after the factorization ----------------------------
 # On by default. Threads for the steps that still ran on one thread (slu_idle.h lists them).

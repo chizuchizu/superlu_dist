@@ -27,7 +27,8 @@
             const int tiny0 = *tiny;
             const int replaceTiny = (options->ReplaceTinyPivot == YES) ? 1 : 0;
             size_t used = 0;
-            long nLevels = 0;
+            long nLevels = 0, nParts = 0;
+            std::vector<std::vector<sluLvlPart>> lvlParts;   /* read by the GPU until the synchronization below */
             std::vector<int_t> cls[3], rest;   /* width <= 16, 32, 64; not batched */
             bool handoff = false;
             for (int_t lvl = 0; lvl < maxTopoLevel; ++lvl) {
@@ -75,7 +76,14 @@
                                                replaceTiny, tiny, s0);
                         cnt += cls[c].size();
                     }
-                    sluLvlLaunchSchur((int)cnt, A_gpu.maxSuperSize, dA_gpu, seg, s0);
+                    std::vector<sluLvlPart> part;
+                    if (sluLvlSplitMost() > 0 && sluLvlSplit(*this, seg, cnt, sluLvlSplitMost(), part)) {
+                        nParts += part.size();
+                        lvlParts.push_back(std::move(part));
+                        sluLvlLaunchParts((int)lvlParts.back().size(), A_gpu.maxSuperSize, dA_gpu,
+                                          lvlParts.back().data(), s0);
+                    } else
+                        sluLvlLaunchSchur((int)cnt, A_gpu.maxSuperSize, dA_gpu, seg, s0);
                     slu_gpu_scatter_pending = true;
                     used += cnt;
                     nLevels++;
@@ -102,8 +110,8 @@
             stat->TinyPivots += *tiny - tiny0;
             free(hNodes);
             if (!iam && options->PrintStat == YES)
-                printf("MI300A level batching: %zu of %ld supernodes in %ld levels, first %ld on the CPU\n",
-                       used, (long)nnodes, nLevels, (long)warmNodes);
+                printf("MI300A level batching: %zu of %ld supernodes in %ld levels, first %ld on the CPU, %ld split workgroups\n",
+                       used, (long)nnodes, nLevels, (long)warmNodes, nParts);
             if (!handoff) return 0;
         }
     }
