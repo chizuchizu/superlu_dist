@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run-time settings of the fast configuration on one AMD MI300A (README_MI300A.md).
+# Run-time settings of the fast configuration on one AMD MI300A (README.md).
 #   source example_scripts/mi300a_env.sh            set the variables in this shell
 #   example_scripts/mi300a_env.sh COMMAND ...       run one command with them
 # A variable that is already set keeps its value. The library must be built with

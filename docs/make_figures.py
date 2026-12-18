@@ -1,4 +1,4 @@
-"""Draw the figures of README_MI300A.md from the CSV files in this folder.
+"""Draw the figures of README.md from the CSV files in this folder.
     python3 docs/make_figures.py        (matplotlib >= 3.5; writes docs/*.png and docs/*.svg)
 solver_time.csv  time of one call to pdgssvx3d, per matrix and version
 reuse.csv        repeated solves with the same sparsity pattern (Fact = ...)

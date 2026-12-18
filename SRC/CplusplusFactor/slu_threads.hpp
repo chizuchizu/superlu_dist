@@ -1,4 +1,4 @@
-/* Host-side helpers of the MI300A path (see README_MI300A.md).
+/* Host-side helpers of the MI300A path (see README.md).
  *
  * The CplusplusFactor sources are compiled as HIP without -fopenmp, so "#pragma omp" is
  * ignored there. sluParFor() runs a loop on std::threads instead. With SLU_LVL_FIX=1 the

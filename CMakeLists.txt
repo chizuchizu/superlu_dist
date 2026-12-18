@@ -53,7 +53,7 @@ option(TPL_COMBBLAS_INCLUDE_DIRS "List of absolute paths to CombBLAS include dir
 #-- CUDA
 option(TPL_ENABLE_CUDALIB   "Enable the CUDA libraries" OFF)
 option(TPL_ENABLE_HIPLIB   "Enable the HIP libraries" OFF)
-option(enable_mi300a       "Enable the unified-memory code for AMD MI300A (needs HIP, see README_MI300A.md)" OFF)
+option(enable_mi300a       "Enable the unified-memory code for AMD MI300A (needs HIP, see README.md)" OFF)
 #-- NVSHMEM
 option(TPL_ENABLE_NVSHMEM   "Enable the NVSHMEM libraries" OFF)
 option(TPL_ENABLE_ROCSHMEM   "Enable the ROCSHMEM libraries" OFF)
