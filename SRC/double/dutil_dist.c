@@ -875,6 +875,9 @@ void dZeroLblocks(int iam, int n, gridinfo_t *grid, dLUstruct_t *LUstruct)
     extra = nsupers % grid->npcol;
     mycol = MYCOL( iam, grid );
     if ( mycol < extra ) ++ncb;
+#if defined(_OPENMP) && defined(SLU_MI300A)
+#pragma omp parallel for private(index, nzval, nsupr, gb, nsupc, j, r) schedule(dynamic, 16)
+#endif
     for (lb = 0; lb < ncb; ++lb) {
 	index = Llu->Lrowind_bc_ptr[lb];
 	if ( index ) { /* Not an empty column */
@@ -884,7 +887,7 @@ void dZeroLblocks(int iam, int n, gridinfo_t *grid, dLUstruct_t *LUstruct)
 	    nsupc = SuperSize( gb );
 	    for (j = 0; j < nsupc; ++j) {
                 for (r = 0; r < nsupr; ++r) {
-                    nzval[r + j*nsupr] = zero;
+                    nzval[r + (int_t) j*nsupr] = zero;
 		}
             }
 	}
@@ -1506,6 +1509,9 @@ void dZeroUblocks(int iam, int n, gridinfo_t *grid, dLUstruct_t *LUstruct)
     extra = nsupers % grid->nprow;
     myrow = MYROW( iam, grid );
     if ( myrow < extra ) ++nrb;
+#if defined(_OPENMP) && defined(SLU_MI300A)
+#pragma omp parallel for private(index, nzval, len, i) schedule(dynamic, 64)
+#endif
     for (lb = 0; lb < nrb; ++lb) {
 	index = Llu->Ufstnz_br_ptr[lb];
 	if ( index ) { /* Not an empty row */

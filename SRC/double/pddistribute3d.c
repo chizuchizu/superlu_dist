@@ -1667,6 +1667,160 @@ float slu_finish_dist(superlu_dist_options_t *options, int_t n, dLUstruct_t *LUs
     return mem;
 }
 
+/* Reuse of the pattern (SLU_REUSE_FAST, MI300A build only, on by default): 0 gives the serial
+   refill and the distribution path of upstream. */
+int slu_reuse_fast(void)
+{
+#ifdef SLU_MI300A
+    const char *e = getenv("SLU_REUSE_FAST");
+    return !(e && *e) || atoi(e);
+#else
+    return 0;
+#endif
+}
+
+/* 1 if every U segment on this process is empty or starts at the top of its block row, as the shared U layout
+   stores them. The factorization can then work in place on U (no packed copy, no copy back). */
+int slu_u_is_dense(int_t n, gridinfo_t *grid, dLUstruct_t *LUstruct)
+{
+    int_t *xsup = LUstruct->Glu_persist->xsup, nsupers = LUstruct->Glu_persist->supno[n-1] + 1;
+    int myrow = MYROW( grid->iam, grid ), dense = 1;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic, 256) reduction(&&: dense)
+#endif
+    for (int_t ib = myrow; ib < nsupers; ib += grid->nprow) {
+        int_t *index = LUstruct->Llu->Ufstnz_br_ptr[LBi( ib, grid )], p = BR_HEADER;
+        if ( !index || !dense ) continue;
+        for (int_t b = 0; b < index[0] && dense; ++b) {
+            int_t w = SuperSize( index[p] );
+            for (int_t c = 0; c < w; ++c) dense = dense && (index[p + UB_DESCRIPTOR + c] == xsup[ib] || index[p + UB_DESCRIPTOR + c] == xsup[ib+1]);
+            p += UB_DESCRIPTOR + w;
+        }
+    }
+    return dense;
+}
+
+/* Put the values of A (columns xa, asub, a, already permuted) into the existing L and U of this process,
+   Fact = SamePattern_SameRowPerm. Same result as the serial loop in the distribution routine.
+   All entries of L and U are set to zero first. Each block column writes to its own part of L and of
+   every U row, so block columns can be filled by different threads. A U row stores its blocks one after
+   another; the place where each thread's columns start is found in one pass over the U index. */
+static int slu_refill_values(int_t nsupers, int_t *xsup, int_t *supno, int_t ldaspa, int_t *ilsum,
+                              int_t *xa, int_t *asub, double *a, dLocalLU_t *Llu, gridinfo_t *grid)
+{
+    const int myrow = MYROW( grid->iam, grid ), mycol = MYCOL( grid->iam, grid );
+    const int_t nrbu = CEILING( nsupers, grid->nprow );
+    int_t **Li = Llu->Lrowind_bc_ptr, **Ui = Llu->Ufstnz_br_ptr;
+    double **Lv = Llu->Lnzval_bc_ptr, **Uv = Llu->Unzval_br_ptr;
+    int nt = 1;
+#ifdef _OPENMP
+    nt = omp_get_max_threads();
+#endif
+    /* Block columns of thread r: start[r] .. start[r+1]-1, about the same amount of work each. */
+    int_t *start = intMalloc_dist( nt + 1 );
+    int_t *ptr = intMalloc_dist( (int_t) nt * nrbu + 1 ), *off = intMalloc_dist( (int_t) nt * nrbu + 1 );
+    if ( !start || !ptr || !off ) ABORT("Malloc fails for the refill of L and U.");
+    long long work = 0, done = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        int r = 0;
+        for (int_t jb = 0; jb < nsupers; ++jb) {
+            if ( PCOL( jb, grid ) != mycol ) continue;
+            int_t *index = Li[LBj( jb, grid )];
+            long long w = (xa[xsup[jb+1]] - xa[xsup[jb]]) * 2 + (index ? index[1] : 0) + 8;
+            if ( !pass ) { work += w; continue; }
+            while ( r < nt && done * nt >= work * r ) start[r++] = jb;
+            done += w;
+        }
+        if ( pass ) while ( r <= nt ) start[r++] = nsupers;
+    }
+    start[0] = 0; start[nt] = nsupers;
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 64)
+#endif
+        for (int_t ib = myrow; ib < nsupers; ib += grid->nprow) {
+            int_t lb = LBi( ib, grid ), *index = Ui[lb];
+            if ( !index ) continue;
+            memset(Uv[lb], 0, index[1] * sizeof(double));
+            int_t p = BR_HEADER, o = 0;
+            int r = 0;
+            for (int_t b = 0; b < index[0]; ++b) {
+                int_t k = index[p], w = SuperSize( k );
+                while ( r < nt && start[r] <= k ) { ptr[(int_t) r * nrbu + lb] = p; off[(int_t) r * nrbu + lb] = o; ++r; }
+                o += index[p+1];
+                p += UB_DESCRIPTOR + w;
+            }
+            while ( r < nt ) { ptr[(int_t) r * nrbu + lb] = p; off[(int_t) r * nrbu + lb] = o; ++r; }
+        }
+#ifdef _OPENMP
+#pragma omp for schedule(dynamic, 16)
+#endif
+        for (int_t jb = mycol; jb < nsupers; jb += grid->npcol) {
+            int_t lk = LBj( jb, grid ), *index = Li[lk];
+            if ( index ) memset(Lv[lk], 0, index[1] * SuperSize( jb ) * sizeof(double));
+        }
+        int_t *pos = intMalloc_dist( ldaspa + 1 );   /* local row -> row in the current L block column */
+        if ( !pos ) ABORT("Malloc fails for pos[].");
+        for (int_t i = 0; i < ldaspa; ++i) pos[i] = SLU_EMPTY;
+#ifdef _OPENMP
+#pragma omp for schedule(static, 1)
+#endif
+        for (int r = 0; r < nt; ++r) {
+            int_t *up = ptr + (int_t) r * nrbu, *uo = off + (int_t) r * nrbu;
+            for (int_t jb = start[r]; jb < start[r+1]; ++jb) {
+                if ( PCOL( jb, grid ) != mycol ) continue;
+                int_t lk = LBj( jb, grid ), *index = Li[lk], nsupr = 0, q = BC_HEADER, row = 0;
+                double *lusup = Lv[lk];
+                if ( index ) {
+                    nsupr = index[1];
+                    for (int_t b = 0; b < index[0]; ++b) {
+                        int_t gb = index[q], m = index[q+1], shift = ilsum[LBi( gb, grid )] - xsup[gb];
+                        q += LB_DESCRIPTOR;
+                        for (int_t i = 0; i < m; ++i) pos[shift + index[q++]] = row++;
+                    }
+                }
+                for (int_t j = xsup[jb]; j < xsup[jb+1]; ++j) {
+                    int_t jc = j - xsup[jb];
+                    for (int_t i = xa[j]; i < xa[j+1]; ++i) {
+                        int_t irow = asub[i], gb = supno[irow];
+                        if ( PROW( gb, grid ) != myrow ) continue;
+                        int_t lb = LBi( gb, grid );
+                        if ( gb < jb ) {
+                            int_t *ui = Ui[lb], k = -1;
+                            if ( !ui ) continue;
+                            while ( up[lb] < ui[2] && (k = ui[up[lb]]) < jb ) {
+                                uo[lb] += ui[up[lb]+1];
+                                up[lb] += UB_DESCRIPTOR + SuperSize( k );
+                            }
+                            if ( up[lb] >= ui[2] || k != jb ) continue;
+                            int_t s = up[lb] + UB_DESCRIPTOR, o = uo[lb];
+                            for (int_t c = 0; c < jc; ++c) o += xsup[gb+1] - ui[s + c];
+                            if ( irow >= ui[s + jc] ) Uv[lb][o + irow - ui[s + jc]] = a[i];
+                        } else if ( index ) {
+                            int_t t = pos[ilsum[lb] + irow - xsup[gb]];
+                            if ( t != SLU_EMPTY ) lusup[t + jc * nsupr] = a[i];
+                        }
+                    }
+                }
+                if ( index ) {
+                    q = BC_HEADER;
+                    for (int_t b = 0; b < index[0]; ++b) {
+                        int_t gb = index[q], m = index[q+1], shift = ilsum[LBi( gb, grid )] - xsup[gb];
+                        q += LB_DESCRIPTOR;
+                        for (int_t i = 0; i < m; ++i) pos[shift + index[q++]] = SLU_EMPTY;
+                    }
+                }
+            }
+        }
+        SUPERLU_FREE(pos);
+    }
+    SUPERLU_FREE(start); SUPERLU_FREE(ptr); SUPERLU_FREE(off);
+    return nt;
+}
+
 float
 slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 	     dScalePermstruct_t *ScalePermstruct,
@@ -1884,7 +2038,13 @@ slu_distribute_panels(superlu_dist_options_t *options, int_t n, SuperMatrix *A,
 		       ".. Phase 1 - ReDistribute_A time: %.2f\t\n", t);
 #endif
 
-    if ( options->Fact == SamePattern_SameRowPerm ) {
+    if ( options->Fact == SamePattern_SameRowPerm && slu_reuse_fast() ) {
+
+	/* The new values go into the existing L and U, in parallel. */
+	int nt = slu_refill_values(nsupers, xsup, supno, Llu->ldalsum, Llu->ilsum, xa, asub, a, Llu, grid);
+	mem_use += nt * (2.0 * CEILING( nsupers, grid->nprow ) + Llu->ldalsum) * iword;
+
+    } else if ( options->Fact == SamePattern_SameRowPerm ) {
 
 #if ( PROFlevel>=1 )
 	t_l = t_u = 0; u_blks = 0;

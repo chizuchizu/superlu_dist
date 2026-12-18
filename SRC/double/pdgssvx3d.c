@@ -45,6 +45,8 @@ extern float slu_distribute_panels(superlu_dist_options_t *, int_t, SuperMatrix 
 /* CplusplusFactor/LUgpuCHandle_interface_impl.cu */
 extern float slu_factor_with_dist(dLUgpu_Handle, superlu_dist_options_t *, int_t,
                                   dLUstruct_t *, gridinfo_t *);
+extern int slu_reuse_fast(void);
+extern int slu_u_is_dense(int_t, gridinfo_t *, dLUstruct_t *);
 extern dLUgpu_Handle slu_create_prepared(int_t, int_t, dLUstruct_t *, gridinfo3d_t *, SCT_t *,
     superlu_dist_options_t *, SuperLUStat_t *, int *, slu_leaf_pipe *);
 extern int slu_warm_enabled(void);
@@ -861,11 +863,15 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
        (SLU_PIPE_LEAVES, SLU_SHARED_U) and build the solve metadata during the factorization
        (SLU_OVERLAP_DIST). */
     slu_leaf_pipe pipe = {0};
-    const int panelPath = options->Fact == DOFACT &&
+    /* SamePattern builds L and U from nothing, like DOFACT, so it can use the same path.
+       SamePattern_SameRowPerm keeps the storage and only refills it (SLU_REUSE_FAST). */
+    const int reuseFast = slu_reuse_fast();
+    const int panelPath = (options->Fact == DOFACT || (options->Fact != FACTORED && reuseFast)) &&
         options->SolveOnly != YES && gpu3dVersion == 1 && options->batchCount == 0 &&
         grid3d->zscp.Np == 1 && get_acc_offload(options) && !get_acc_solve();
     const int sharePanels = panelPath && slu_env("SLU_SHARED_U");
-    int deferDist = panelPath && slu_env("SLU_OVERLAP_DIST") && slu_threads_on("TRSCOMM");
+    const int refillOnly = options->Fact == SamePattern_SameRowPerm;
+    int deferDist = panelPath && !refillOnly && slu_env("SLU_OVERLAP_DIST") && slu_threads_on("TRSCOMM");
     if (deferDist && (grid->nprow > 1 || grid->npcol > 1)) {
         /* The worker exchanges solve-tree metadata while the main thread broadcasts
            numerical panels. All ranks must choose the same path. */
@@ -1316,7 +1322,7 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 		    dist_mem_use = 0;
 		} else
 #ifdef SLU_MI300A
-                if ((deferDist || sharePanels) && parSymbFact == NO) {
+                if ((deferDist || sharePanels) && !refillOnly && parSymbFact == NO) {
                     /* one layer: no other layer contributes to anorm */
                     pipe.thresh = smach_dist("Epsilon") * anorm;
                     dist_mem_use = slu_distribute_panels(options, n, A, ScalePermstruct,
@@ -1326,6 +1332,15 @@ PDGSSVX3D(superlu_dist_options_t *options, SuperMatrix *A,
 #endif
                 dist_mem_use = pddistribute3d(options, n, A, ScalePermstruct,
 					    Glu_freeable, LUstruct, grid3d);
+#ifdef SLU_MI300A
+                /* SamePattern_SameRowPerm: if U has the shared layout, factorize in place as the first time */
+                if (sharePanels && refillOnly && LUstruct->batch_dev == NULL) {
+                    int dense = slu_u_is_dense(n, grid, LUstruct);
+                    MPI_Allreduce(MPI_IN_PLACE, &dense, 1, MPI_INT, MPI_MIN, grid->comm);
+                    pipe.thresh = smach_dist("Epsilon") * anorm;
+                    pipe.shared_u = dense;
+                }
+#endif
 		stat->utime[DIST] = SuperLU_timer_() - t;
 
 		/* Deallocate storage used in symbolic factorization. */

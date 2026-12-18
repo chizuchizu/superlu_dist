@@ -57,6 +57,11 @@ export SLU_LVL_SPLIT=${SLU_LVL_SPLIT:-64}
 # SLU_IDLE=0 turns all of them off, SLU_IDLE_<NAME>=0 one of them.
 export SLU_IDLE=${SLU_IDLE:-1}
 
+# --- repeated solves with the same pattern ---------------------------------------
+# On by default. SamePattern uses the same fast path as the first solve; SamePattern_SameRowPerm
+# refills L and U with all threads and factorizes in place. 0 = the path of upstream.
+export SLU_REUSE_FAST=${SLU_REUSE_FAST:-1}
+
 # --- answer check -----------------------------------------------------------------
 # On by default. 0 switches off the check of the answer and the automatic second factorization.
 export SLU_SAFE=${SLU_SAFE:-1}
